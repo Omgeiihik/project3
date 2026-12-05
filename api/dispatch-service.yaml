@@ -44,6 +44,18 @@ paths:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/Vehicle' }
+  /internal/v1/dispatch/assign/{orderId}:
+    delete:
+      tags: [internal]
+      summary: Освободить ресурсы при компенсации саги
+      parameters:
+        - in: path
+          name: orderId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Назначение удалено (повторный вызов безопасен)
 components:
   schemas:
     Assignment:

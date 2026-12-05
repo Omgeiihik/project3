@@ -28,6 +28,11 @@ paths:
     post:
       tags: [internal]
       summary: Webhook от платёжного шлюза
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, format: uuid }
       requestBody:
         required: true
         content:
@@ -41,6 +46,16 @@ paths:
       responses:
         '200':
           description: Обработано
+        '400':
+          description: Неверный запрос
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: Конфликт ключа идемпотентности или счёт недоступен
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
 components:
   schemas:
     Invoice:

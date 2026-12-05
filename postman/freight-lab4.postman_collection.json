@@ -1,0 +1,96 @@
+{
+  "info": {
+    "_postman_id": "71d457fc-5e52-4cd7-93d6-171b960e0014",
+    "name": "Freight management - lab 4",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Сквозной заказ через gateway. Для сценария отказа установите paymentStatus=FAILED."
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://127.0.0.1:8000" },
+    { "key": "clientId", "value": "c1a2b3c4-1111-4111-8111-111111111111" },
+    { "key": "orderId", "value": "" },
+    { "key": "invoiceId", "value": "" },
+    { "key": "paymentStatus", "value": "SUCCESS" }
+  ],
+  "item": [
+    {
+      "name": "1. Create order",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Idempotency-Key", "value": "{{$guid}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"clientId\": \"{{clientId}}\",\n  \"pickupAddress\": \"Moscow, Lenin street 1\",\n  \"deliveryAddress\": \"Saint Petersburg, Nevsky avenue 10\",\n  \"cargo\": { \"weightKg\": 1500, \"volumeM3\": 10, \"type\": \"GENERAL\" }\n}"
+        },
+        "url": "{{baseUrl}}/api/v1/orders"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Order created', () => pm.response.to.have.status(201));",
+              "pm.collectionVariables.set('orderId', pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Start shipment",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{}" },
+        "url": "{{baseUrl}}/api/v1/tracking/{{orderId}}/start"
+      }
+    },
+    {
+      "name": "3. Complete delivery",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{}" },
+        "url": "{{baseUrl}}/api/v1/tracking/{{orderId}}/complete"
+      }
+    },
+    {
+      "name": "4. Read order and invoice ID",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/api/v1/orders/{{orderId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Invoice has been created', () => pm.expect(pm.response.json().invoiceId).to.be.ok);",
+              "pm.collectionVariables.set('invoiceId', pm.response.json().invoiceId);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Payment callback (SUCCESS or FAILED)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Idempotency-Key", "value": "{{$guid}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"invoiceId\": \"{{invoiceId}}\",\n  \"status\": \"{{paymentStatus}}\"\n}"
+        },
+        "url": "{{baseUrl}}/api/v1/payments/webhook"
+      }
+    }
+  ]
+}

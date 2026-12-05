@@ -34,6 +34,11 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+        '409':
+          description: Конфликт Idempotency-Key или сага заказа ещё выполняется
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
     get:
       tags: [public]
       summary: Список заявок (с пагинацией)
@@ -97,6 +102,26 @@ paths:
       responses:
         '200':
           description: Статус обновлён
+  /internal/v1/orders/{id}:
+    get:
+      tags: [internal]
+      summary: Получить данные заказа для взаимодействия сервисов
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Заказ с рассчитанным маршрутом и статусом
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '404':
+          description: Не найдено
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
 components:
   schemas:
     CreateOrderRequest:
@@ -122,6 +147,15 @@ components:
         route: { $ref: '#/components/schemas/Route' }
         assignedDriverId: { type: string, format: uuid }
         assignedVehicleId: { type: string, format: uuid }
+        invoiceId: { type: string, format: uuid }
+        documents:
+          type: array
+          items:
+            type: object
+            required: [documentId, type]
+            properties:
+              documentId: { type: string, format: uuid }
+              type: { type: string, enum: [TRANSPORT_WAYBILL, DRIVER_LOG] }
     Route:
       type: object
       properties:

@@ -22,6 +22,34 @@ paths:
       responses:
         '202':
           description: Координаты приняты
+  /internal/v1/tracking/{orderId}/start:
+    post:
+      tags: [internal]
+      summary: Начать перевозку и перевести заказ в IN_TRANSIT
+      parameters:
+        - in: path
+          name: orderId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Перевозка начата
+        '409':
+          description: Недопустимый переход статуса заказа
+  /internal/v1/tracking/{orderId}/complete:
+    post:
+      tags: [internal]
+      summary: Завершить перевозку и опубликовать delivery.completed
+      parameters:
+        - in: path
+          name: orderId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '202':
+          description: Событие доставки принято брокером
+        '409':
+          description: Заказ не находится в IN_TRANSIT
   /api/v1/tracking/{orderId}:
     get:
       tags: [public]

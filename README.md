@@ -176,8 +176,8 @@
 
 | Топик / очередь | Издатель | Подписчики | Структура сообщения |
 |-----------------|----------|------------|---------------------|
-| `order.status.changed` | `order-service` | `tracking-service`, `notification-service` | `{ eventId, eventType, occurredAt, schemaVersion, payload: { orderId, oldStatus, newStatus } }` |
-| `delivery.completed` | `tracking-service` | `order-service`, `settlement-service` | `{ eventId, eventType, occurredAt, schemaVersion, payload: { orderId, completedAt, actualRoute } }` |
+| `order.status.changed` | `order-service` | `tracking-service`, `notification-service` | `{ eventId, eventType, occurredAt, schemaVersion, payload: { orderId, clientId, oldStatus, newStatus } }` |
+| `delivery.completed` | `tracking-service` | `order-service`, `dispatch-service`, `settlement-service` | `{ eventId, eventType, occurredAt, schemaVersion, payload: { orderId, completedAt, actualRoute } }` |
 | `invoice.created` | `settlement-service` | `order-service`, `notification-service` | `{ eventId, eventType, occurredAt, schemaVersion, payload: { invoiceId, orderId, amount, currency } }` |
 | `payment.received` | `settlement-service` | `order-service`, `notification-service` | `{ eventId, eventType, occurredAt, schemaVersion, payload: { paymentId, invoiceId, amount, currency } }` |
 | `payment.failed` | `settlement-service` | `order-service`, `notification-service` | `{ eventId, eventType, occurredAt, schemaVersion, payload: { invoiceId, orderId, reason } }` |
@@ -208,3 +208,63 @@
 - Если оплата не поступила в течение заданного времени, `order-service` переводит заказ в статус `PAYMENT_OVERDUE`, уведомляет клиента.
 - Если оплата отклонена (`payment.failed`), заказ переводится в `PAYMENT_FAILED`, инициируется повторная попытка или эскалация к бухгалтеру.
 - Поскольку груз уже доставлен, откатить перевозку нельзя, поэтому компенсация заключается в финансовых корректировках (возврат средств, изменение счёта) и уведомлениях.
+
+---
+
+## Лабораторная работа №4. Реализация микросервисов
+
+Реализованы семь бизнес-сервисов и API Gateway по контрактам из `api/`:
+`order-service`, `routing-service`, `dispatch-service`, `document-service`,
+`tracking-service`, `settlement-service`, `notification-service`.
+Основной акцент — на реальных связях между компонентами, а не на запуске
+тяжёлой инфраструктуры.
+
+### Реализованные взаимодействия
+
+- Клиент обращается через API Gateway (`http://127.0.0.1:8000`). Gateway проксирует
+  публичные запросы; прямой доступ к сервисным приложениям закрыт внутренним
+  dev-токеном.
+- При создании заказа `order-service` синхронно вызывает по HTTP
+  `routing-service`, `dispatch-service` и `document-service`. Формируются маршрут,
+  назначение, накладная и путевой лист.
+- `tracking-service` синхронно вызывает внутренний endpoint `order-service`,
+  чтобы начать перевозку. При доставке он публикует `delivery.completed`.
+- In-memory брокер асинхронно связывает сервисы событиями
+  `order.status.changed`, `delivery.completed`, `invoice.created`,
+  `payment.received` и `payment.failed`. Обработчики дедуплицируют сообщения по
+  `eventId`.
+- Сага оформления компенсирует ошибку синхронного шага: отменяет заказ,
+  освобождает транспорт и удаляет уже созданные документы. При отказе оплаты
+  счёт помечается `CANCELLED`, заказ — `PAYMENT_FAILED`, клиент получает уведомление.
+- Каждый бизнес-сервис владеет отдельной SQLite-БД; ошибки возвращаются в формате
+  Problem Details. Создание заказа и callback оплаты поддерживают `Idempotency-Key`.
+- После `delivery.completed` `dispatch-service` освобождает транспорт, а
+  `notification-service` сохраняет уведомления с `clientId` получателя.
+
+Локальные моки внешних интеграций: расчёт картографического маршрута, платёжный
+шлюз, брокер RabbitMQ и хранилище MinIO. Межсервисные синхронные вызовы остаются
+реальными HTTP-запросами на отдельных локальных портах. Данные и конфигурация
+описаны в [docs/demo-scenarios.md](docs/demo-scenarios.md), коллекция запросов —
+`postman/freight-lab4.postman_collection.json`.
+
+### Запуск и проверка
+
+Требуется Python 3.10 или новее. Gateway работает на порту 8000, сервисы —
+на портах 8001–8007; внутренние запросы используют заголовок
+`X-Internal-Service-Token`.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m services
+```
+
+Откройте `http://127.0.0.1:8000/` для интерактивной браузерной демонстрации или
+`http://127.0.0.1:8000/docs` для Swagger API. Выполнение успешного сценария и отказа
+оплаты описано в `docs/demo-scenarios.md`. Автотесты проверяют сквозное создание,
+доставку, оба исхода оплаты, идемпотентность и асинхронные уведомления:
+
+```powershell
+python -m unittest -v
+```

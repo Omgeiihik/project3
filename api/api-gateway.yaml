@@ -1,0 +1,154 @@
+openapi: 3.1.0
+info:
+  title: freight-api-gateway
+  version: 1.0.0
+  description: Единственная клиентская точка входа; сервисные API доступны только через gateway.
+servers:
+  - url: http://localhost:8000
+paths:
+  /api/v1/orders:
+    post:
+      summary: Создать заявку
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './order-service.yaml#/components/schemas/CreateOrderRequest' }
+      responses:
+        '201':
+          description: Заявка с рассчитанным маршрутом, назначением и документами
+          content:
+            application/json:
+              schema: { $ref: './order-service.yaml#/components/schemas/Order' }
+        '400':
+          description: Ошибка валидации
+        '409':
+          description: Конфликт Idempotency-Key
+    get:
+      summary: Список заявок
+      parameters:
+        - in: query
+          name: page
+          schema: { type: integer, default: 0 }
+        - in: query
+          name: size
+          schema: { type: integer, default: 20 }
+      responses:
+        '200':
+          description: Страница заявок
+  /api/v1/orders/{id}:
+    get:
+      summary: Получить заявку
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Текущее состояние саги
+          content:
+            application/json:
+              schema: { $ref: './order-service.yaml#/components/schemas/Order' }
+        '404':
+          description: Заявка не найдена
+  /api/v1/tracking/location:
+    post:
+      summary: Передать координаты водителя
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId, latitude, longitude, timestamp]
+              properties:
+                orderId: { type: string, format: uuid }
+                latitude: { type: number, minimum: -90, maximum: 90 }
+                longitude: { type: number, minimum: -180, maximum: 180 }
+                timestamp: { type: string, format: date-time }
+      responses:
+        '202':
+          description: Координаты приняты
+  /api/v1/tracking/{orderId}:
+    get:
+      summary: Получить точки маршрута
+      parameters:
+        - in: path
+          name: orderId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: История координат
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: './tracking-service.yaml#/components/schemas/TrackingPoint' }
+  /api/v1/tracking/{orderId}/start:
+    post:
+      summary: Начать перевозку (демо-действие водителя)
+      parameters:
+        - in: path
+          name: orderId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Заказ перешёл в IN_TRANSIT
+  /api/v1/tracking/{orderId}/complete:
+    post:
+      summary: Подтвердить доставку (демо-действие водителя)
+      parameters:
+        - in: path
+          name: orderId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '202':
+          description: Событие delivery.completed отправлено
+        '409':
+          description: Перевозка не начата
+  /api/v1/payments/webhook:
+    post:
+      summary: Имитировать callback платёжного шлюза
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invoiceId, status]
+              properties:
+                invoiceId: { type: string, format: uuid }
+                status: { type: string, enum: [SUCCESS, FAILED] }
+      responses:
+        '200':
+          description: Платёж обработан; дальнейшее обновление заказа асинхронно
+        '409':
+          description: Конфликт идемпотентности или счёт недоступен
+  /api/v1/documents/{id}:
+    get:
+      summary: Скачать сгенерированный PDF
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: PDF-документ
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }

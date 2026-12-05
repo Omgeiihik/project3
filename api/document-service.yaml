@@ -43,6 +43,18 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+  /internal/v1/documents/order/{orderId}:
+    delete:
+      tags: [internal]
+      summary: Удалить документы заказа при компенсации саги
+      parameters:
+        - in: path
+          name: orderId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Документы удалены; повторный вызов безопасен
 components:
   schemas:
     DocumentInfo:

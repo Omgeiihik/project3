@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Грузоперевозки — демо микросервисов</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Segoe UI", Arial, sans-serif;
+      color: #172033;
+      background: #f3f6fb;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header {
+      padding: 28px max(24px, calc((100% - 1040px) / 2));
+      color: white;
+      background: linear-gradient(120deg, #123b70, #176b87);
+    }
+    header h1 { margin: 0 0 8px; font-size: 26px; }
+    header p { margin: 0; color: #d7e8f6; }
+    main { max-width: 1040px; margin: 24px auto; padding: 0 20px 36px; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, .8fr); gap: 18px; }
+    .card {
+      padding: 22px;
+      border: 1px solid #dfe6ef;
+      border-radius: 12px;
+      background: white;
+      box-shadow: 0 4px 16px #16324f0b;
+    }
+    h2 { margin: 0 0 14px; font-size: 19px; }
+    label { display: block; margin: 14px 0 6px; font-size: 14px; font-weight: 600; }
+    input, select {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 7px;
+      background: #fff;
+      color: #172033;
+      font: inherit;
+    }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    button, .link {
+      display: inline-block;
+      margin-top: 16px;
+      padding: 10px 15px;
+      border: 0;
+      border-radius: 7px;
+      color: white;
+      background: #176b87;
+      font: inherit;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    button:hover, .link:hover { background: #10566e; }
+    button:disabled { opacity: .55; cursor: wait; }
+    button.secondary { color: #16415f; background: #e7f1f7; }
+    button.secondary:hover { background: #d5e8f2; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .actions button { margin-top: 10px; }
+    .muted { color: #607087; font-size: 14px; line-height: 1.5; }
+    .status { margin: 12px 0; padding: 10px 12px; border-radius: 7px; background: #f0f4f8; }
+    .status.error { color: #8d2020; background: #fff0ef; }
+    .status.success { color: #14532d; background: #eaf8ef; }
+    pre {
+      overflow: auto;
+      max-height: 340px;
+      padding: 13px;
+      border-radius: 8px;
+      color: #e5eef8;
+      background: #142235;
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .steps { padding-left: 20px; color: #42526a; line-height: 1.65; }
+    .links { display: flex; flex-wrap: wrap; gap: 8px; }
+    .links .link { margin-top: 0; }
+    @media (max-width: 760px) {
+      .layout { grid-template-columns: 1fr; }
+      header { padding: 24px; }
+      main { margin-top: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Система управления грузоперевозками</h1>
+    <p>Демонстрация взаимодействия микросервисов · лабораторная работа №4</p>
+  </header>
+  <main>
+    <div class="layout">
+      <section class="card">
+        <h2>Провести перевозку</h2>
+        <p class="muted">Создайте заказ, затем отметьте начало и завершение перевозки. События доставки и оплаты обрабатываются асинхронно.</p>
+        <form id="order-form">
+          <label for="pickup">Адрес погрузки</label>
+          <input id="pickup" required minlength="3" value="Москва, ул. Ленина, 1">
+          <label for="delivery">Адрес доставки</label>
+          <input id="delivery" required minlength="3" value="Санкт-Петербург, Невский пр., 10">
+          <div class="row">
+            <div>
+              <label for="weight">Вес, кг</label>
+              <input id="weight" type="number" min="1" value="1500" required>
+            </div>
+            <div>
+              <label for="volume">Объём, м³</label>
+              <input id="volume" type="number" min="0.1" step="0.1" value="10" required>
+            </div>
+          </div>
+          <label for="cargo-type">Тип груза</label>
+          <select id="cargo-type">
+            <option>GENERAL</option>
+            <option>FRAGILE</option>
+            <option>PERISHABLE</option>
+            <option>HAZARDOUS</option>
+          </select>
+          <button id="create-button" type="submit">1. Создать заказ</button>
+        </form>
+
+        <div class="actions">
+          <button class="secondary" id="start-button" disabled>2. Начать перевозку</button>
+          <button class="secondary" id="complete-button" disabled>3. Подтвердить доставку</button>
+        </div>
+        <div class="actions">
+          <button class="secondary" id="success-button" disabled>4а. Оплата прошла</button>
+          <button class="secondary" id="failure-button" disabled>4б. Оплата отклонена</button>
+        </div>
+        <div id="status" class="status" role="status">Готово к демонстрации. Создайте заказ.</div>
+      </section>
+
+      <aside>
+        <section class="card">
+          <h2>Что происходит внутри</h2>
+          <ol class="steps">
+            <li>Gateway принимает запрос клиента.</li>
+            <li>Order синхронно вызывает Routing, Dispatch и Documents.</li>
+            <li>Tracking публикует событие <code>delivery.completed</code>.</li>
+            <li>Settlement создаёт счёт; Order получает <code>invoice.created</code>.</li>
+            <li>Платёж закрывает заказ или переводит его в <code>PAYMENT_FAILED</code>.</li>
+            <li>Notification сохраняет уведомления из событий.</li>
+          </ol>
+          <div class="links">
+            <a class="link" href="/docs">Swagger API</a>
+            <a class="link" href="/openapi.json">OpenAPI JSON</a>
+          </div>
+        </section>
+        <section class="card" style="margin-top: 18px">
+          <h2>Ответ сервиса</h2>
+          <pre id="result">После создания заказа здесь появятся его ID, маршрут, назначение и документы.</pre>
+        </section>
+      </aside>
+    </div>
+  </main>
+  <script>
+    (() => {
+      const state = { order: null, invoiceId: null, busy: false };
+      const status = document.getElementById("status");
+      const result = document.getElementById("result");
+
+      function showStatus(message, kind = "") {
+        status.textContent = message;
+        status.className = `status ${kind}`;
+      }
+
+      function render(value) {
+        result.textContent = JSON.stringify(value, null, 2);
+      }
+
+      function setBusy(busy) {
+        state.busy = busy;
+        const orderStatus = state.order?.status;
+        document.getElementById("create-button").disabled = busy;
+        document.getElementById("start-button").disabled = busy || orderStatus !== "ASSIGNED";
+        document.getElementById("complete-button").disabled = busy || orderStatus !== "IN_TRANSIT";
+        const canPay = Boolean(state.invoiceId) && orderStatus === "INVOICED";
+        document.getElementById("success-button").disabled = busy || !canPay;
+        document.getElementById("failure-button").disabled = busy || !canPay;
+      }
+
+      async function api(path, options = {}) {
+        const response = await fetch(path, {
+          ...options,
+          headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+        });
+        const contentType = response.headers.get("content-type") || "";
+        const body = contentType.includes("json") ? await response.json() : await response.text();
+        if (!response.ok) {
+          throw new Error(body.detail || body.title || `HTTP ${response.status}`);
+        }
+        return body;
+      }
+
+      async function run(action, successMessage) {
+        if (state.busy) return;
+        setBusy(true);
+        try {
+          const value = await action();
+          if (value) render(value);
+          showStatus(successMessage, "success");
+        } catch (error) {
+          showStatus(error.message, "error");
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      async function refreshOrder() {
+        state.order = await api(`/api/v1/orders/${state.order.id}`);
+        if (state.order.invoiceId) state.invoiceId = state.order.invoiceId;
+        render(state.order);
+        return state.order;
+      }
+
+      document.getElementById("order-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        run(async () => {
+          const body = {
+            clientId: crypto.randomUUID(),
+            pickupAddress: document.getElementById("pickup").value,
+            deliveryAddress: document.getElementById("delivery").value,
+            cargo: {
+              weightKg: Number(document.getElementById("weight").value),
+              volumeM3: Number(document.getElementById("volume").value),
+              type: document.getElementById("cargo-type").value,
+            },
+          };
+          state.order = await api("/api/v1/orders", {
+            method: "POST",
+            headers: { "Idempotency-Key": crypto.randomUUID() },
+            body: JSON.stringify(body),
+          });
+          state.invoiceId = null;
+          return state.order;
+        }, "Заказ создан: маршрут рассчитан, транспорт назначен, документы готовы.");
+      });
+
+      document.getElementById("start-button").addEventListener("click", () => {
+        run(async () => {
+          await api(`/api/v1/tracking/${state.order.id}/start`, { method: "POST", body: "{}" });
+          return refreshOrder();
+        }, "Перевозка начата. Заказ в статусе IN_TRANSIT.");
+      });
+
+      document.getElementById("complete-button").addEventListener("click", () => {
+        run(async () => {
+          await api("/api/v1/tracking/location", {
+            method: "POST",
+            body: JSON.stringify({
+              orderId: state.order.id,
+              latitude: 55.7558,
+              longitude: 37.6173,
+              timestamp: new Date().toISOString(),
+            }),
+          });
+          await api(`/api/v1/tracking/${state.order.id}/complete`, { method: "POST", body: "{}" });
+          const deadline = Date.now() + 5000;
+          do {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            await refreshOrder();
+          } while (!state.order.invoiceId && Date.now() < deadline);
+          if (!state.order.invoiceId) throw new Error("Счёт пока не создан. Нажмите «Обновить статус».");
+          return state.order;
+        }, "Доставка зарегистрирована, счёт выставлен (invoice.created).");
+      });
+
+      async function pay(paymentStatus) {
+        await run(async () => {
+          await api("/api/v1/payments/webhook", {
+            method: "POST",
+            headers: { "Idempotency-Key": crypto.randomUUID() },
+            body: JSON.stringify({ invoiceId: state.invoiceId, status: paymentStatus }),
+          });
+          const expectedStatus = paymentStatus === "SUCCESS" ? "CLOSED" : "PAYMENT_FAILED";
+          const deadline = Date.now() + 5000;
+          do {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            await refreshOrder();
+          } while (state.order.status !== expectedStatus && Date.now() < deadline);
+          if (state.order.status !== expectedStatus) {
+            throw new Error("Событие оплаты ещё обрабатывается. Обновите статус заказа через Swagger.");
+          }
+          return state.order;
+        }, paymentStatus === "SUCCESS"
+          ? "Платёж получен. Заказ закрыт."
+          : "Платёж отклонён. Заказ переведён в PAYMENT_FAILED.");
+      }
+
+      document.getElementById("success-button").addEventListener("click", () => pay("SUCCESS"));
+      document.getElementById("failure-button").addEventListener("click", () => pay("FAILED"));
+    })();
+  </script>
+</body>
+</html>
