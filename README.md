@@ -188,26 +188,25 @@
 
 **Надёжность событий и компенсаций:**
 
-- **Transactional outbox.** `order.status.changed`, `payment.received`/`payment.failed`, `delivery.completed` и `invoice.created` записываются в таблицу `event_outbox` в той же SQLite-транзакции, что и изменение состояния. Для статусов заказа это включает создание `NEW` и последующие переходы, в том числе созданные обработчиками событий. Фоновый публикатор отправляет их в брокер и помечает доставленными только после успешной обработки всеми подписчиками. Если процесс упал между коммитом и публикацией, событие останется в outbox и будет доставлено после рестарта.
-- **Повтор по идемпотентному ключу.** Повторный платёжный callback или повторный вызов `complete` заново ставит сохранённый `eventId` в очередь. Это восстанавливает событие, потерянное в in-memory очереди; повторная обработка безопасна благодаря `processed_events`.
+- **Transactional outbox.** `order.status.changed`, `payment.received`/`payment.failed`, `delivery.completed` и `invoice.created` записываются в таблицу `event_outbox` в той же SQLite-транзакции, что и изменение состояния. Для статусов заказа это включает создание `NEW` и последующие переходы, в том числе созданные обработчиками событий. Публикатор помечает событие отправленным после publisher confirm от RabbitMQ; durable queues хранят сообщения до ACK подписчика. Если публикация не подтверждена, запись остаётся в outbox для повтора.
+- **Повтор по идемпотентному ключу.** Повторный платёжный callback или вызов `complete` может повторно опубликовать сохранённый `eventId`. Подписчики дедуплицируют повторную доставку через `processed_events`.
 - **Отложенная компенсация.** Если освобождение транспорта или удаление документов не удалось, `order-service` сохраняет заказ в `pending_compensations` и повторяет компенсацию в фоне (а также при повторе запроса), пока ресурсы не будут освобождены.
 - **Возобновление саги.** Заказ, «застрявший» в `NEW`, `ROUTE_CALCULATED` или `ASSIGNED` без двух документов из-за падения процесса, при повторе с тем же `Idempotency-Key` продолжается с сохранённого шага, а не возвращает `409` навсегда.
 
 ### Фактический стек исполняемой версии
 
-Архитектурная таблица выше описывает целевые/рассматриваемые технологии. В
-реализованном учебном демо используются Python 3.12, FastAPI и Uvicorn; сервисы
-связаны HTTP/JSON-запросами, а асинхронные события передаются через потокобезопасную
-in-memory очередь. RabbitMQ, PostgreSQL, Redis, MinIO и Keycloak в этой версии не
-запускаются: для них используются локальные упрощённые реализации или моки.
+В демо используются Python 3.12, FastAPI и Uvicorn, HTTP/JSON для синхронных
+вызовов и RabbitMQ для асинхронных событий. RabbitMQ запускается отдельным
+контейнером через Docker Compose. PostgreSQL, Redis, MinIO и Keycloak остаются
+целевыми/рассматриваемыми технологиями; исполняемая версия использует SQLite,
+локальный мок маршрутизации и локальную генерацию PDF.
 
 Данные каждого бизнес-сервиса хранятся в отдельном SQLite-файле. При запуске
 `python -m services` каталог по умолчанию — `data/` в корне проекта; его можно
-переопределить переменной `FREIGHT_DATA_DIR`. В Docker каталог данных контейнера —
-`/data`; для сохранения файлов между пересозданиями контейнера его подключают к
-Docker volume, например `-v freight-data:/data`. GitHub Actions запускает тесты
-во временных каталогах и собирает образ, но не запускает постоянную базу данных:
-GHCR хранит Docker-образ, а не файлы приложения.
+переопределить переменной `FREIGHT_DATA_DIR`. Docker Compose подключает именованные
+volumes `freight-data` для SQLite и `rabbitmq-data` для состояния RabbitMQ.
+GitHub Actions использует временный RabbitMQ service для теста брокера, а GHCR
+хранит Docker-образ, не рабочие данные приложения.
 
 ---
 
@@ -254,10 +253,11 @@ GHCR хранит Docker-образ, а не файлы приложения.
   назначение, накладная и путевой лист.
 - `tracking-service` синхронно вызывает внутренний endpoint `order-service`,
   чтобы начать перевозку. При доставке он публикует `delivery.completed`.
-- In-memory брокер асинхронно связывает сервисы событиями
+- RabbitMQ асинхронно связывает сервисы событиями
   `order.status.changed`, `delivery.completed`, `invoice.created`,
-  `payment.received` и `payment.failed`. Обработчики дедуплицируют сообщения по
-  `eventId`.
+  `payment.received` и `payment.failed`. Для каждого подписчика создана своя
+  durable queue; обработчики подтверждают сообщения после обработки и
+  дедуплицируют повторы по `eventId`.
 - Сага оформления компенсирует ошибку синхронного шага: отменяет заказ,
   освобождает транспорт и удаляет уже созданные документы. При отказе оплаты
   счёт помечается `CANCELLED`, заказ — `PAYMENT_FAILED`, клиент получает уведомление.
@@ -266,10 +266,11 @@ GHCR хранит Docker-образ, а не файлы приложения.
 - После `delivery.completed` `dispatch-service` освобождает транспорт, а
   `notification-service` сохраняет уведомления с `clientId` получателя.
 
-Локальные моки внешних интеграций: расчёт картографического маршрута, платёжный
-шлюз, брокер RabbitMQ и хранилище MinIO. Межсервисные синхронные вызовы остаются
-реальными HTTP-запросами на отдельных локальных портах. Данные и конфигурация
-описаны в [docs/demo-scenarios.md](docs/demo-scenarios.md), коллекция запросов —
+Локальные моки внешних интеграций: расчёт картографического маршрута и платёжный
+шлюз. RabbitMQ — реальный брокер, MinIO заменён локально сгенерированным PDF.
+Межсервисные синхронные вызовы остаются реальными HTTP-запросами на отдельных
+локальных портах. Данные и конфигурация описаны в
+[docs/demo-scenarios.md](docs/demo-scenarios.md), коллекция запросов —
 `postman/freight-lab4.postman_collection.json`.
 
 ### Запуск и проверка
@@ -279,21 +280,24 @@ GHCR хранит Docker-образ, а не файлы приложения.
 `X-Internal-Service-Token`.
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m services
+Copy-Item .env.example .env
+# При необходимости измените пароль RabbitMQ в .env
+docker compose up --build
 ```
 
 Откройте `http://127.0.0.1:8000/` для интерактивной браузерной демонстрации или
 `http://127.0.0.1:8000/docs` для Swagger API. Выполнение успешного сценария и отказа
-оплаты описано в `docs/demo-scenarios.md`.
+оплаты описано в `docs/demo-scenarios.md`. Для запуска Python-приложения напрямую
+на хосте RabbitMQ должен быть доступен по `localhost:5672`; настройки подключения
+задаются переменными `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USER` и
+`RABBITMQ_PASSWORD`.
 
 Автотесты разделены на unit- и интеграционные:
 
 ```powershell
 python -m unittest -v tests.test_units      # события, брокер, состояния заказа, тарифы, PDF
-python -m unittest -v tests.test_workflow   # сквозной сценарий, оплата, компенсация, gateway
+python -m unittest -v tests.test_workflow   # сквозной сценарий на in-memory fake broker
+python -m unittest -v tests.test_rabbitmq   # durable очередь; нужен запущенный RabbitMQ
 ```
 
 Интеграционные тесты проверяют создание заказа, доставку, успешную и отклонённую
@@ -328,17 +332,17 @@ python -m unittest -v tests.test_workflow   # сквозной сценарий,
 
 1. **Build microservices** — установка зависимостей, `compileall` и импорт всех
    восьми модулей (Gateway и семь бизнес-сервисов).
-2. **Unit and integration tests** — unit-тесты бизнес-логики/брокера и
-   интеграционные тесты сквозных сценариев.
+2. **Unit and integration tests** — unit-тесты бизнес-логики и интеграционные
+   сценарии с fake broker; отдельный тест проверяет durable RabbitMQ queue.
 3. **Build container and publish on main** — сборка Docker-образа; при Pull
    Request образ только собирается, при успешном push в `main` публикуется в
    GitHub Container Registry (`ghcr.io/omgeiihik/project3`) с тегами `main` и
    `sha-<commit>`.
 
-Сборка сохраняет архитектуру ЛР4: сервисы используют общий in-memory брокер,
-поэтому создаётся единый runnable-образ приложения. Для авторизации используется
-GitHub Actions `GITHUB_TOKEN` и право `packages: write` только у job публикации;
-секреты в коде не хранятся. Имя образа для GHCR приводится к нижнему регистру.
+Публикуется единый runnable-образ демо-приложения; RabbitMQ запускается отдельным
+контейнером. Для авторизации используется GitHub Actions `GITHUB_TOKEN` и право
+`packages: write` только у job публикации; секреты публикации в коде не хранятся.
+Имя образа для GHCR приводится к нижнему регистру.
 
 - [Открыть GitHub Actions](https://github.com/Omgeiihik/project3/actions/workflows/ci-cd.yml)
 - [Описание CI/CD, локальные команды и демонстрация ошибки теста](docs/cicd.md)
@@ -361,14 +365,16 @@ python -m pip install -r requirements.txt
 python -m compileall -q services tests
 python -m unittest -v tests.test_units
 python -m unittest -v tests.test_workflow
+python -m unittest -v tests.test_rabbitmq
 ```
 
 Сборка контейнера и запуск для проверки выполняются при установленном Docker
 Desktop:
 
 ```powershell
-docker build -t freight-system:local .
-docker run --rm -p 8000:8000 -v freight-data:/data freight-system:local
+Copy-Item .env.example .env
+# При необходимости измените пароль RabbitMQ в .env
+docker compose up --build
 ```
 
 После запуска откройте `http://localhost:8000/`. Статус-бейдж выше показывает

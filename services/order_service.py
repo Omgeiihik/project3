@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from services.common import (
     ApiError,
     EventOutbox,
-    InMemoryBroker,
+    EventBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
@@ -79,7 +79,7 @@ class StatusRequest(BaseModel):
 
 def create_app(
     db_path: Path,
-    broker: InMemoryBroker,
+    broker: EventBroker,
     routing_url: str,
     dispatch_url: str,
     document_url: str,
@@ -392,12 +392,40 @@ def create_app(
                 detail += "; compensation errors: " + "; ".join(compensation_errors)
             raise ApiError(503, "Order saga failed", detail) from exc
 
+    def ensure_invoiced(db: Connection, order_id: str) -> None:
+        row = db.execute(
+            "SELECT status FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        if row is None:
+            transition_in_db(db, order_id, "INVOICED")
+            return
+        status = row["status"]
+        if status == "IN_TRANSIT":
+            transition_in_db(db, order_id, "DELIVERED")
+            status = "DELIVERED"
+        if status == "DELIVERED":
+            transition_in_db(db, order_id, "INVOICED")
+        elif status not in {"INVOICED", "PAID", "CLOSED", "PAYMENT_FAILED"}:
+            transition_in_db(db, order_id, "INVOICED")
+
     def handle_delivery_completed(event: dict[str, Any]) -> None:
         order_id = event["payload"]["orderId"]
         with connect(db_path) as db:
             if not record_event_once(db, event["eventId"]):
                 return
-            transition_in_db(db, order_id, "DELIVERED")
+            row = db.execute(
+                "SELECT status FROM orders WHERE id = ?", (order_id,)
+            ).fetchone()
+            if row is None:
+                transition_in_db(db, order_id, "DELIVERED")
+            elif row["status"] not in {
+                "DELIVERED",
+                "INVOICED",
+                "PAID",
+                "CLOSED",
+                "PAYMENT_FAILED",
+            }:
+                transition_in_db(db, order_id, "DELIVERED")
 
     def handle_invoice_created(event: dict[str, Any]) -> None:
         payload = event["payload"]
@@ -408,27 +436,39 @@ def create_app(
                 "UPDATE orders SET invoice_id = ? WHERE id = ?",
                 (payload["invoiceId"], payload["orderId"]),
             )
-            transition_in_db(db, payload["orderId"], "INVOICED")
+            ensure_invoiced(db, payload["orderId"])
 
     def handle_payment_received(event: dict[str, Any]) -> None:
-        order_id = event["payload"]["orderId"]
+        payload = event["payload"]
+        order_id = payload["orderId"]
         with connect(db_path) as db:
             if not record_event_once(db, event["eventId"]):
                 return
+            db.execute(
+                "UPDATE orders SET invoice_id = ? WHERE id = ?",
+                (payload["invoiceId"], order_id),
+            )
+            ensure_invoiced(db, order_id)
             transition_in_db(db, order_id, "PAID")
             transition_in_db(db, order_id, "CLOSED")
 
     def handle_payment_failed(event: dict[str, Any]) -> None:
-        order_id = event["payload"]["orderId"]
+        payload = event["payload"]
+        order_id = payload["orderId"]
         with connect(db_path) as db:
             if not record_event_once(db, event["eventId"]):
                 return
+            db.execute(
+                "UPDATE orders SET invoice_id = ? WHERE id = ?",
+                (payload["invoiceId"], order_id),
+            )
+            ensure_invoiced(db, order_id)
             transition_in_db(db, order_id, "PAYMENT_FAILED")
 
-    broker.subscribe("delivery.completed", handle_delivery_completed)
-    broker.subscribe("invoice.created", handle_invoice_created)
-    broker.subscribe("payment.received", handle_payment_received)
-    broker.subscribe("payment.failed", handle_payment_failed)
+    broker.subscribe("delivery.completed", handle_delivery_completed, "order-service")
+    broker.subscribe("invoice.created", handle_invoice_created, "order-service")
+    broker.subscribe("payment.received", handle_payment_received, "order-service")
+    broker.subscribe("payment.failed", handle_payment_failed, "order-service")
 
     @app.post("/api/v1/orders", status_code=201)
     def create_order(

@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from services.common import (
     ApiError,
-    InMemoryBroker,
+    EventBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
@@ -50,7 +50,7 @@ def _make_pdf(text: str) -> bytes:
     return bytes(pdf)
 
 
-def create_app(db_path: Path, _broker: InMemoryBroker) -> FastAPI:
+def create_app(db_path: Path, _broker: EventBroker) -> FastAPI:
     app = FastAPI(title="document-service")
     install_error_handlers(app)
     install_internal_auth(app)

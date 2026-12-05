@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from services.common import ApiError
+from services.common import ApiError, InMemoryBroker, new_event
 from services.routing_service import calculate_quote
 from services.server import Runtime
 
@@ -52,6 +52,7 @@ class FreightWorkflowTests(unittest.TestCase):
         self.runtime = Runtime(
             data_dir=Path(self.temp_dir.name),
             port_base=available_port_base(),
+            broker=InMemoryBroker(),
         )
         self.runtime.start()
 
@@ -600,6 +601,89 @@ class FreightWorkflowTests(unittest.TestCase):
         recovered = self.wait_for_status(order_id, "INVOICED")
         self.assertTrue(recovered["invoiceId"])
         self.assertNotEqual(recovered["invoiceId"], invoiced["invoiceId"])
+
+    def test_invoice_created_can_arrive_before_delivery_completed(self):
+        _, _, order = self.create_order()
+        order_id = order["id"]
+        start_status, _ = self.call_gateway(
+            "POST", f"/api/v1/tracking/{order_id}/start", {}
+        )
+        self.assertEqual(start_status, 200)
+        self.wait_for_status(order_id, "IN_TRANSIT")
+
+        invoice_event = new_event(
+            "invoice.created",
+            {
+                "invoiceId": str(uuid.uuid4()),
+                "orderId": order_id,
+                "amount": 100,
+                "currency": "RUB",
+            },
+        )
+        self.assertTrue(self.runtime.broker.publish_and_wait(invoice_event))
+        invoiced = self.wait_for_status(order_id, "INVOICED")
+        self.assertEqual(
+            invoiced["invoiceId"], invoice_event["payload"]["invoiceId"]
+        )
+
+        delivery_event = new_event(
+            "delivery.completed",
+            {
+                "orderId": order_id,
+                "completedAt": "2025-01-01T00:00:00Z",
+                "actualRoute": [],
+            },
+        )
+        self.assertTrue(self.runtime.broker.publish_and_wait(delivery_event))
+        self.assertEqual(
+            self.call_gateway("GET", f"/api/v1/orders/{order_id}")[1]["status"],
+            "INVOICED",
+        )
+
+    def test_payment_received_can_arrive_before_invoice_and_delivery_events(self):
+        _, _, order = self.create_order()
+        order_id = order["id"]
+        self.call_gateway("POST", f"/api/v1/tracking/{order_id}/start", {})
+        self.wait_for_status(order_id, "IN_TRANSIT")
+
+        invoice_id = str(uuid.uuid4())
+        payment_event = new_event(
+            "payment.received",
+            {
+                "paymentId": str(uuid.uuid4()),
+                "invoiceId": invoice_id,
+                "orderId": order_id,
+                "amount": 100,
+                "currency": "RUB",
+            },
+        )
+        self.assertTrue(self.runtime.broker.publish_and_wait(payment_event))
+        closed = self.wait_for_status(order_id, "CLOSED")
+        self.assertEqual(closed["invoiceId"], invoice_id)
+
+        invoice_event = new_event(
+            "invoice.created",
+            {
+                "invoiceId": invoice_id,
+                "orderId": order_id,
+                "amount": 100,
+                "currency": "RUB",
+            },
+        )
+        delivery_event = new_event(
+            "delivery.completed",
+            {
+                "orderId": order_id,
+                "completedAt": "2025-01-01T00:00:00Z",
+                "actualRoute": [],
+            },
+        )
+        self.assertTrue(self.runtime.broker.publish_and_wait(invoice_event))
+        self.assertTrue(self.runtime.broker.publish_and_wait(delivery_event))
+        self.assertEqual(
+            self.call_gateway("GET", f"/api/v1/orders/{order_id}")[1]["status"],
+            "CLOSED",
+        )
 
     def test_route_mock_rejects_identical_addresses(self):
         with self.assertRaises(ApiError) as error:

@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from services.common import (
     ApiError,
     EventOutbox,
-    InMemoryBroker,
+    EventBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
@@ -31,7 +31,7 @@ class PaymentWebhook(BaseModel):
     status: Literal["SUCCESS", "FAILED"]
 
 
-def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI:
+def create_app(db_path: Path, broker: EventBroker, order_url: str) -> FastAPI:
     app = FastAPI(title="settlement-service")
     install_error_handlers(app)
     install_internal_auth(app)
@@ -132,7 +132,9 @@ def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI
         with connect(db_path) as db:
             record_event_once(db, event["eventId"])
 
-    broker.subscribe("delivery.completed", handle_delivery_completed)
+    broker.subscribe(
+        "delivery.completed", handle_delivery_completed, "settlement-service"
+    )
 
     @app.post("/internal/v1/invoices", status_code=201)
     def issue_invoice(request: InvoiceRequest):
@@ -226,9 +228,8 @@ def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI
                 # publisher retries until subscribers have handled the event.
                 outbox.enqueue(db, event)
         if replay_event_id:
-            # A callback retry must recover an event that was lost after the
-            # payment commit (e.g. while it sat in the in-memory queue).
-            # Republishing with the same eventId keeps consumers idempotent.
+            # A callback retry can re-publish an event after broker recovery.
+            # Reusing eventId keeps consumers idempotent.
             outbox.republish(replay_event_id)
         return response_body
 

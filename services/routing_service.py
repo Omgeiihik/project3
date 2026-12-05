@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from services.common import (
     ApiError,
-    InMemoryBroker,
+    EventBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
@@ -43,7 +43,7 @@ def calculate_quote(
     }
 
 
-def create_app(db_path: Path, _broker: InMemoryBroker) -> FastAPI:
+def create_app(db_path: Path, _broker: EventBroker) -> FastAPI:
     app = FastAPI(title="routing-service")
     install_error_handlers(app)
     install_internal_auth(app)

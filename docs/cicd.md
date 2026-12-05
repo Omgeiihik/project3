@@ -7,12 +7,11 @@
 `.github/workflows/ci-cd.yml`.
 
 Лабораторная №4 запускает семь бизнес-сервисов и API Gateway как одно локальное
-демо-приложение с отдельными HTTP-портами и SQLite-файлами. Поэтому pipeline
-проверяет всю систему (включая интеграционные сценарии между сервисами) и
-публикует один образ `freight-system`, который запускает то же приложение.
-Это сохраняет работоспособность in-memory брокера: все его подписчики должны
-работать в одном процессе. Раздельная публикация образов для каждого сервиса
-потребует отдельного брокера сообщений.
+демо-приложение с отдельными HTTP-портами и SQLite-файлами. Pipeline проверяет
+всю систему и публикует один образ `freight-system`; RabbitMQ запускается отдельным
+контейнером. В тестовом job GitHub Actions также поднимает RabbitMQ service и
+проверяет durable очередь и повторную доставку после перезапуска consumer.
+Разделение приложений на отдельные сервисные образы в этом демо пока не настроено.
 
 ## Этапы workflow
 
@@ -26,8 +25,9 @@ Workflow запускается автоматически при Pull Request �
    сборку каждого сервиса независимо.
 2. **Unit and integration tests**: запускает unit-тесты
    (`tests.test_units`: события, идемпотентность, брокер, состояния заказа,
-   тарификация, PDF) и интеграционные тесты (`tests.test_workflow`: сквозной
-   заказ, доставка, оплата, компенсация саги, события и API Gateway).
+   тарификация, PDF), интеграционные тесты (`tests.test_workflow`: сквозной
+   заказ, доставка, оплата, компенсация саги и API Gateway с fake broker) и
+   `tests.test_rabbitmq` против RabbitMQ service.
 3. **Build container and publish on main**: выполняется только после успешных
    тестов. Docker Buildx собирает `Dockerfile`; GitHub Actions cache используется
    для слоёв образа. При Pull Request образ собирается, но не публикуется.
@@ -46,17 +46,30 @@ Workflow запускается автоматически при Pull Request �
 PowerShell:
 
 ```powershell
+Copy-Item .env.example .env
+# При необходимости измените пароль RabbitMQ в .env
+docker compose up --build
+```
+
+Для запуска тестов на хосте поднимите только RabbitMQ:
+
+```powershell
+docker compose up -d rabbitmq
+$env:RABBITMQ_HOST = "localhost"
+$env:RABBITMQ_PORT = "5672"
+$env:RABBITMQ_USER = "freight"
+$env:RABBITMQ_PASSWORD = "change-this-local-password"
 python -m pip install -r requirements.txt
 python -m compileall -q services tests
 python -m unittest -v tests.test_units
 python -m unittest -v tests.test_workflow
-docker build -t freight-system:local .
-docker run --rm -p 8000:8000 -v freight-data:/data freight-system:local
+python -m unittest -v tests.test_rabbitmq
 ```
 
 Откройте `http://localhost:8000/` для демо или `http://localhost:8000/docs`
-для Swagger. Docker Desktop должен быть запущен для команд `docker build` и
-`docker run`. Проверить состояние контейнера:
+для Swagger. Docker Desktop должен быть запущен. Для остановки контейнеров без
+удаления данных используйте `docker compose down`; `docker compose down -v`
+удалит также volumes `freight-data` и `rabbitmq-data`. Проверить состояние контейнера:
 
 ```powershell
 docker ps

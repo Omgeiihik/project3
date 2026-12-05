@@ -3,10 +3,9 @@
 ## Запуск
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m services
+Copy-Item .env.example .env
+# При необходимости измените пароль RabbitMQ в .env
+docker compose up --build
 ```
 
 После запуска откройте `http://127.0.0.1:8000/`: на главной странице есть
@@ -129,14 +128,11 @@ Invoke-RestMethod -Method Post -Uri "$base/api/v1/payments/webhook" `
 
 `order.status.changed`, `payment.received`, `payment.failed`, `delivery.completed`
 и `invoice.created` сохраняются в `event_outbox` атомарно с изменением состояния
-и публикуются фоновым процессом. Для статусов заказа это включает создание `NEW`
-и последующие переходы, инициированные как HTTP-запросами, так и обработчиками
-других событий. Сообщение считается доставленным только после успешной обработки
-всеми подписчиками. Поэтому падение между коммитом и публикацией не теряет событие.
-Повтор платёжного callback или повторный `complete` возвращает прежний ответ, но
-заново ставит сохранённый `eventId` в очередь — это восстанавливает событие, если
-оно потерялось в in-memory очереди. Повторная обработка безопасна: каждый
-подписчик дедуплицирует события по `eventId`.
+и публикуются фоновым процессом в durable RabbitMQ queues. Публикатор помечает
+событие отправленным после publisher confirm; потребители подтверждают сообщение
+после обработки. При ошибке обработчика сообщение возвращается в очередь.
+Повтор платёжного callback или `complete` может опубликовать прежний `eventId`;
+обработчики безопасно пропускают дубликаты через `processed_events`.
 
 ## Границы реальных компонентов и моков
 
@@ -145,7 +141,7 @@ Invoke-RestMethod -Method Post -Uri "$base/api/v1/payments/webhook" `
 | Gateway, order, routing, dispatch, documents, tracking, settlement, notifications | Отдельные FastAPI-приложения и HTTP-порты; запускаются локально одним процессом |
 | Межсервисные синхронные вызовы | Реальные HTTP/JSON-запросы между локальными портами; клиентский трафик проходит через gateway |
 | Хранилище каждого сервиса | Отдельный постоянный SQLite-файл |
-| Асинхронные события | In-memory очередь с отдельным worker-потоком; доставка внутри одного процесса |
+| Асинхронные события | RabbitMQ topic exchange `freight.events`, durable очередь на каждого подписчика, persistent messages и manual ACK |
 | Картографический провайдер | Детерминированный мок расчёта дистанции и стоимости в routing-service |
 | Платёжный шлюз | Мок: `POST /api/v1/payments/webhook`, статус задаётся `SUCCESS` или `FAILED` |
 | PDF/MinIO и Keycloak | MinIO заменён локально сгенерированным PDF; Keycloak/JWT не поднимается, внутренние порты закрыты dev-токеном |
@@ -156,3 +152,8 @@ Invoke-RestMethod -Method Post -Uri "$base/api/v1/payments/webhook" `
 python -m unittest -v tests.test_units
 python -m unittest -v tests.test_workflow
 ```
+
+`tests.test_workflow` использует in-memory fake broker, чтобы изолированно проверять
+бизнес-сценарии. Для проверки реальной durable очереди сначала запустите RabbitMQ
+через Compose, задайте `RABBITMQ_HOST=localhost` и credentials из `.env`, затем
+выполните `python -m unittest -v tests.test_rabbitmq`.

@@ -59,6 +59,24 @@ jobs:
     name: Unit and integration tests
     needs: build
     runs-on: ubuntu-latest
+    services:
+      rabbitmq:
+        image: rabbitmq:4-management
+        env:
+          RABBITMQ_DEFAULT_USER: freight
+          RABBITMQ_DEFAULT_PASS: ci-only-password
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      RABBITMQ_HOST: localhost
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: freight
+      RABBITMQ_PASSWORD: ci-only-password
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -78,6 +96,9 @@ jobs:
 
       - name: Run integration tests
         run: python -m unittest -v tests.test_workflow
+
+      - name: Verify durable RabbitMQ queues
+        run: python -m unittest -v tests.test_rabbitmq
 
   package:
     name: Build container and publish on main

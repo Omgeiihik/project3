@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from services.common import (
     ApiError,
-    InMemoryBroker,
+    EventBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
@@ -28,7 +28,7 @@ class AssignmentRequest(BaseModel):
     requiredCapacityKg: float = Field(gt=0)
 
 
-def create_app(db_path: Path, broker: InMemoryBroker) -> FastAPI:
+def create_app(db_path: Path, broker: EventBroker) -> FastAPI:
     app = FastAPI(title="dispatch-service")
     install_error_handlers(app)
     install_internal_auth(app)
@@ -74,7 +74,9 @@ def create_app(db_path: Path, broker: InMemoryBroker) -> FastAPI:
                 return
             db.execute("DELETE FROM assignments WHERE order_id = ?", (order_id,))
 
-    broker.subscribe("delivery.completed", release_delivered_order)
+    broker.subscribe(
+        "delivery.completed", release_delivered_order, "dispatch-service"
+    )
 
     @app.get("/internal/v1/dispatch/available")
     def available_vehicles(minCapacityKg: float = Query(default=0, ge=0)):

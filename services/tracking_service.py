@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from services.common import (
     ApiError,
     EventOutbox,
-    InMemoryBroker,
+    EventBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
@@ -29,7 +29,7 @@ class LocationRequest(BaseModel):
 
 
 def create_app(
-    db_path: Path, broker: InMemoryBroker, order_url: str
+    db_path: Path, broker: EventBroker, order_url: str
 ) -> FastAPI:
     app = FastAPI(title="tracking-service")
     install_error_handlers(app)
@@ -86,7 +86,9 @@ def create_app(
                 (payload["orderId"], next_status),
             )
 
-    broker.subscribe("order.status.changed", handle_order_status)
+    broker.subscribe(
+        "order.status.changed", handle_order_status, "tracking-service"
+    )
 
     @app.post("/internal/v1/tracking/location", status_code=202)
     def accept_location(request: LocationRequest):
@@ -189,7 +191,7 @@ def create_app(
                 outbox.enqueue(db, event)
         if replay_event_id:
             # A repeated completion must re-deliver the stored event so a
-            # message lost while in the in-memory queue can still be recovered.
+            # message can be re-published with the same eventId.
             outbox.republish(replay_event_id)
         return Response(status_code=202)
 

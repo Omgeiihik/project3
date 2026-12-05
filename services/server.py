@@ -7,7 +7,7 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI
 
-from services.common import InMemoryBroker
+from services.common import EventBroker, RabbitMQBroker
 from services.dispatch_service import create_app as create_dispatch_app
 from services.document_service import create_app as create_document_app
 from services.gateway import create_app as create_gateway_app
@@ -19,14 +19,19 @@ from services.tracking_service import create_app as create_tracking_app
 
 
 class Runtime:
-    def __init__(self, data_dir: Path | None = None, port_base: int = 8000):
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        port_base: int = 8000,
+        broker: EventBroker | None = None,
+    ):
         self.data_dir = data_dir or Path(
             os.environ.get(
                 "FREIGHT_DATA_DIR", Path(__file__).resolve().parent.parent / "data"
             )
         )
         self.port_base = port_base
-        self.broker = InMemoryBroker()
+        self.broker = broker or RabbitMQBroker()
         self.service_urls = {
             "gateway": f"http://127.0.0.1:{port_base}",
             "order": f"http://127.0.0.1:{port_base + 1}",

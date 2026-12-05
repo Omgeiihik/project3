@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from services.common import (
-    InMemoryBroker,
+    EventBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
@@ -15,7 +15,7 @@ from services.common import (
 )
 
 
-def create_app(db_path: Path, broker: InMemoryBroker) -> FastAPI:
+def create_app(db_path: Path, broker: EventBroker) -> FastAPI:
     app = FastAPI(title="notification-service")
     install_error_handlers(app)
     install_internal_auth(app)
@@ -84,6 +84,6 @@ def create_app(db_path: Path, broker: InMemoryBroker) -> FastAPI:
         "payment.received",
         "payment.failed",
     ):
-        broker.subscribe(event_type, notify)
+        broker.subscribe(event_type, notify, "notification-service")
 
     return app
