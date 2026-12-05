@@ -134,6 +134,26 @@ Invoke-RestMethod -Method Post -Uri "$base/api/v1/payments/webhook" `
 Повтор платёжного callback или `complete` может опубликовать прежний `eventId`;
 обработчики безопасно пропускают дубликаты через `processed_events`.
 
+### Сбой: оплата успешна, но статус заказа временно не обновляется
+
+Интеграционный тест имитирует сбой обработчика `payment.received` три раза:
+settlement-service уже сохраняет успешную оплату (`PAID`), но заказ пока остаётся
+`INVOICED`. Событие остаётся неопубликованным в outbox. После восстановления
+обработчика фоновый outbox-публикатор отправляет событие повторно, и заказ
+переходит в `CLOSED`. Это проверка восстановления, а не возврат средств:
+платёж уже прошёл, повторного списания нет.
+
+Запустить сценарий из корня проекта в PowerShell:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v `
+  tests.test_workflow.FreightWorkflowTests.test_paid_order_status_recovers_after_temporary_handler_failure
+```
+
+Этот workflow-тест использует in-memory broker для моделирования временного
+сбоя обработчика. Проверка сохранения сообщения в настоящей RabbitMQ-очереди
+выполняется отдельно в `tests.test_rabbitmq`.
+
 ## Границы реальных компонентов и моков
 
 | Компонент / связь | Реализация |

@@ -117,6 +117,16 @@ class FreightWorkflowTests(unittest.TestCase):
             timeout=timeout,
         )
 
+    def outbox_pending_count(self, service):
+        db_path = Path(self.temp_dir.name) / f"{service}.sqlite3"
+        db = sqlite3.connect(db_path)
+        try:
+            return db.execute(
+                "SELECT COUNT(*) FROM event_outbox WHERE published_at IS NULL"
+            ).fetchone()[0]
+        finally:
+            db.close()
+
     def interrupt_order(self, order_id, status, keep_assignment):
         """Reproduce a crash in the middle of the creation saga."""
         order_db = Path(self.temp_dir.name) / "order.sqlite3"
@@ -507,6 +517,72 @@ class FreightWorkflowTests(unittest.TestCase):
 
         closed = self.wait_for_status(order["id"], "CLOSED")
         self.assertEqual(closed["status"], "CLOSED")
+
+    def test_paid_order_status_recovers_after_temporary_handler_failure(self):
+        _, _, order = self.create_order()
+        invoiced = self.deliver(order["id"])
+        self.wait_outbox_published("order")
+
+        handlers = self.runtime.broker._handlers["payment.received"]
+        handler_index = next(
+            index
+            for index, handler in enumerate(handlers)
+            if handler.__name__ == "handle_payment_received"
+        )
+        order_handler = handlers[handler_index]
+        recovery = {"enabled": False, "failures": 0}
+
+        def fail_status_update_temporarily(event):
+            if not recovery["enabled"]:
+                recovery["failures"] += 1
+                raise RuntimeError("Simulated temporary order status update failure")
+            order_handler(event)
+
+        handlers[handler_index] = fail_status_update_temporarily
+        try:
+            payment_key = str(uuid.uuid4())
+            payment_payload = {
+                "invoiceId": invoiced["invoiceId"],
+                "status": "SUCCESS",
+            }
+            status, payment = self.call_gateway(
+                "POST",
+                "/api/v1/payments/webhook",
+                payment_payload,
+                {"Idempotency-Key": payment_key},
+            )
+            self.assertEqual(status, 200)
+
+            self.wait_until(
+                lambda: recovery["failures"] >= 3,
+                "The order status handler did not encounter the injected failure.",
+            )
+            self.wait_until(
+                lambda: self.outbox_pending_count("settlement") == 1,
+                "The successful payment event was not retained in the outbox.",
+            )
+            self.assertEqual(
+                self.call_gateway("GET", f"/api/v1/orders/{order['id']}")[1][
+                    "status"
+                ],
+                "INVOICED",
+            )
+            with db_session(Path(self.temp_dir.name) / "settlement.sqlite3") as db:
+                invoice_status = db.execute(
+                    "SELECT status FROM invoices WHERE id = ?",
+                    (invoiced["invoiceId"],),
+                ).fetchone()[0]
+            self.assertEqual(invoice_status, "PAID")
+
+            recovery["enabled"] = True
+            closed = self.wait_for_status(order["id"], "CLOSED")
+            self.assertEqual(closed["status"], "CLOSED")
+            self.wait_outbox_published("settlement")
+            self.assertEqual(recovery["failures"], 3)
+            self.assertTrue(payment["eventId"])
+        finally:
+            recovery["enabled"] = True
+            handlers[handler_index] = order_handler
 
     def test_order_status_events_are_replayed_from_outbox(self):
         self.runtime.broker.stop()
