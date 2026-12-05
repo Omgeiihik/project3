@@ -12,6 +12,7 @@ from services.common import (
     connect,
     install_error_handlers,
     install_internal_auth,
+    install_request_logging,
     utc_now,
 )
 
@@ -53,6 +54,7 @@ def create_app(db_path: Path, _broker: InMemoryBroker) -> FastAPI:
     app = FastAPI(title="document-service")
     install_error_handlers(app)
     install_internal_auth(app)
+    install_request_logging(app)
     with connect(db_path) as db:
         db.execute(
             """CREATE TABLE IF NOT EXISTS documents (

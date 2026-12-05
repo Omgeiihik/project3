@@ -8,10 +8,12 @@ from pydantic import BaseModel, Field
 
 from services.common import (
     ApiError,
+    EventOutbox,
     InMemoryBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
+    install_request_logging,
     new_event,
     record_event_once,
     request_json,
@@ -32,6 +34,7 @@ def create_app(
     app = FastAPI(title="tracking-service")
     install_error_handlers(app)
     install_internal_auth(app)
+    install_request_logging(app)
     with connect(db_path) as db:
         db.executescript(
             """CREATE TABLE IF NOT EXISTS tracking_points (
@@ -47,6 +50,10 @@ def create_app(
                    event_id TEXT PRIMARY KEY
                );"""
         )
+
+    outbox = EventOutbox(db_path, broker)
+    app.add_event_handler("startup", outbox.start)
+    app.add_event_handler("shutdown", outbox.stop)
 
     def handle_order_status(event: dict[str, Any]) -> None:
         payload = event["payload"]
@@ -144,6 +151,7 @@ def create_app(
         except ValueError as exc:
             raise ApiError(400, "Invalid order ID", "orderId must be a UUID.") from exc
         completed_at = utc_now()
+        replay_event_id: str | None = None
         with connect(db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -152,32 +160,37 @@ def create_app(
                 (normalized_id,),
             ).fetchone()
             if row and row["completion_event_id"]:
-                return Response(status_code=202)
-            if row is None or row["status"] != "IN_TRANSIT":
-                raise ApiError(
-                    409,
-                    "Invalid shipment state",
-                    "Only an IN_TRANSIT shipment can be completed.",
-                )
+                replay_event_id = row["completion_event_id"]
             else:
+                if row is None or row["status"] != "IN_TRANSIT":
+                    raise ApiError(
+                        409,
+                        "Invalid shipment state",
+                        "Only an IN_TRANSIT shipment can be completed.",
+                    )
                 db.execute(
                     """UPDATE shipments SET status = 'DELIVERED', completed_at = ?
                        WHERE order_id = ?""",
                     (completed_at, normalized_id),
                 )
-            event = new_event(
-                "delivery.completed",
-                {
-                    "orderId": normalized_id,
-                    "completedAt": completed_at,
-                    "actualRoute": [],
-                },
-            )
-            db.execute(
-                "UPDATE shipments SET completion_event_id = ? WHERE order_id = ?",
-                (event["eventId"], normalized_id),
-            )
-        broker.publish(event)
+                event = new_event(
+                    "delivery.completed",
+                    {
+                        "orderId": normalized_id,
+                        "completedAt": completed_at,
+                        "actualRoute": [],
+                    },
+                )
+                db.execute(
+                    "UPDATE shipments SET completion_event_id = ? WHERE order_id = ?",
+                    (event["eventId"], normalized_id),
+                )
+                # Status change, event id and outbox row commit together.
+                outbox.enqueue(db, event)
+        if replay_event_id:
+            # A repeated completion must re-deliver the stored event so a
+            # message lost while in the in-memory queue can still be recovered.
+            outbox.republish(replay_event_id)
         return Response(status_code=202)
 
     @app.get("/api/v1/tracking/{order_id}")

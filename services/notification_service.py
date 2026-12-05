@@ -9,6 +9,7 @@ from services.common import (
     connect,
     install_error_handlers,
     install_internal_auth,
+    install_request_logging,
     record_event_once,
     utc_now,
 )
@@ -18,6 +19,7 @@ def create_app(db_path: Path, broker: InMemoryBroker) -> FastAPI:
     app = FastAPI(title="notification-service")
     install_error_handlers(app)
     install_internal_auth(app)
+    install_request_logging(app)
     with connect(db_path) as db:
         db.executescript(
             """CREATE TABLE IF NOT EXISTS notifications (
@@ -48,6 +50,12 @@ def create_app(db_path: Path, broker: InMemoryBroker) -> FastAPI:
                        DO UPDATE SET client_id = excluded.client_id""",
                     (order_id, recipient),
                 )
+                if payload.get("clientId"):
+                    db.execute(
+                        """UPDATE notifications SET recipient = ?
+                           WHERE order_id = ? AND recipient = 'customer'""",
+                        (payload["clientId"], order_id),
+                    )
             elif order_id:
                 row = db.execute(
                     "SELECT client_id FROM order_recipients WHERE order_id = ?",

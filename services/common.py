@@ -23,6 +23,7 @@ logger = logging.getLogger("freight.services")
 INTERNAL_TOKEN = os.environ.get(
     "FREIGHT_INTERNAL_TOKEN", "local-development-token"
 )
+HTTP_TIMEOUT_SECONDS = float(os.environ.get("FREIGHT_HTTP_TIMEOUT", "10"))
 
 
 class ApiError(Exception):
@@ -94,6 +95,42 @@ def install_error_handlers(app: FastAPI) -> None:
             },
         )
 
+    @app.exception_handler(Exception)
+    async def unexpected_error_handler(_request: FastAPIRequest, exc: Exception):
+        logger.exception("Unhandled service error: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            media_type="application/problem+json",
+            content={
+                "type": "about:blank",
+                "title": "Internal server error",
+                "status": 500,
+                "detail": "The service failed to process the request.",
+            },
+        )
+
+
+def install_request_logging(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def log_requests(request: FastAPIRequest, call_next):
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception(
+                "%s %s failed", request.method, request.url.path
+            )
+            raise
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        logger.info(
+            "%s %s -> %s (%.1f ms)",
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+        return response
+
 
 def install_internal_auth(app: FastAPI) -> None:
     @app.middleware("http")
@@ -153,19 +190,53 @@ def new_event(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
 EventHandler = Callable[[dict[str, Any]], None]
 
 
+CompletionCallback = Callable[[bool], None]
+
+# (event, attempt number, optional delivery callback)
+BrokerItem = tuple[dict[str, Any], int, CompletionCallback | None]
+
+
 class InMemoryBroker:
     def __init__(self):
         self._handlers: dict[str, list[EventHandler]] = {}
-        self._queue: queue.Queue[tuple[dict[str, Any], int] | None] = queue.Queue()
+        self._queue: queue.Queue[BrokerItem | None] = queue.Queue()
         self._worker: threading.Thread | None = None
         self._stopping = threading.Event()
 
     def subscribe(self, event_type: str, handler: EventHandler) -> None:
         self._handlers.setdefault(event_type, []).append(handler)
 
-    def publish(self, event: dict[str, Any]) -> None:
+    def publish(
+        self,
+        event: dict[str, Any],
+        on_done: CompletionCallback | None = None,
+    ) -> None:
         logger.info("Queued event type=%s id=%s", event["eventType"], event["eventId"])
-        self._queue.put((event, 0))
+        self._queue.put((event, 0, on_done))
+
+    def publish_and_wait(
+        self, event: dict[str, Any], timeout: float = 30.0
+    ) -> bool:
+        """Publish and wait until subscribers finish (or retries are exhausted).
+
+        Used by the transactional outbox: an event is only marked delivered
+        after its handlers actually ran. If the worker is not running, the
+        event stays pending in the outbox for a later attempt.
+        """
+        if not (self._worker and self._worker.is_alive()):
+            return False
+        done = threading.Event()
+        delivered = {"ok": False}
+
+        def on_done(ok: bool) -> None:
+            delivered["ok"] = ok
+            done.set()
+
+        self.publish(event, on_done=on_done)
+        if not done.wait(timeout):
+            logger.warning("Timed out waiting for event %s", event["eventId"])
+            return False
+        return delivered["ok"]
 
     def start(self) -> None:
         if self._worker and self._worker.is_alive():
@@ -189,23 +260,155 @@ class InMemoryBroker:
             if item is None:
                 self._queue.task_done()
                 continue
-            event, attempts = item
+            event, attempts, on_done = item
+            failed_handlers: list[str] = []
             try:
+                # Isolate subscribers: a broken handler must not prevent the
+                # remaining subscribers from receiving the event.
                 for handler in self._handlers.get(event["eventType"], []):
-                    handler(event)
-            except Exception:
-                if attempts < 2:
-                    logger.exception(
-                        "Event handler failed; retrying event %s", event["eventId"]
+                    try:
+                        handler(event)
+                    except Exception:
+                        name = getattr(handler, "__name__", repr(handler))
+                        failed_handlers.append(name)
+                        logger.exception(
+                            "Event handler %s failed for event %s",
+                            name,
+                            event["eventId"],
+                        )
+            finally:
+                if failed_handlers and attempts < 2:
+                    logger.warning(
+                        "Retrying event %s (attempt %s) for failed handlers: %s",
+                        event["eventId"],
+                        attempts + 2,
+                        ", ".join(failed_handlers),
                     )
                     time.sleep(0.05 * (attempts + 1))
-                    self._queue.put((event, attempts + 1))
+                    self._queue.put((event, attempts + 1, on_done))
                 else:
-                    logger.exception(
-                        "Event %s failed after retries", event["eventId"]
-                    )
-            finally:
+                    if failed_handlers:
+                        logger.error(
+                            "Event %s dropped after retries; failed handlers: %s",
+                            event["eventId"],
+                            ", ".join(failed_handlers),
+                        )
+                    if on_done is not None:
+                        try:
+                            on_done(not failed_handlers)
+                        except Exception:
+                            logger.exception("Event completion callback failed")
                 self._queue.task_done()
+
+
+class EventOutbox:
+    """Transactional outbox for events that must survive a process crash.
+
+    The state change and the event row are committed in one SQLite transaction.
+    A background publisher delivers pending events through the broker and only
+    marks them as delivered after all subscribers have handled them. A retry of
+    the triggering HTTP request can requeue an event that was lost while it was
+    sitting in the in-memory queue.
+    """
+
+    def __init__(self, db_path: Path, broker: InMemoryBroker, interval: float = 0.5):
+        self.db_path = db_path
+        self.broker = broker
+        self.interval = interval
+        self._stopping = threading.Event()
+        self._thread: threading.Thread | None = None
+        with connect(db_path) as db:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS event_outbox (
+                       event_id TEXT PRIMARY KEY,
+                       event_json TEXT NOT NULL,
+                       created_at TEXT NOT NULL,
+                       published_at TEXT,
+                       revision INTEGER NOT NULL DEFAULT 0
+                   )"""
+            )
+            columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(event_outbox)")
+            }
+            if "revision" not in columns:
+                db.execute(
+                    "ALTER TABLE event_outbox "
+                    "ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"
+                )
+
+    def enqueue(self, db: sqlite3.Connection, event: dict[str, Any]) -> None:
+        """Insert an event using the caller's transaction."""
+        db.execute(
+            """INSERT OR IGNORE INTO event_outbox
+               (event_id, event_json, created_at, published_at, revision)
+               VALUES (?, ?, ?, NULL, 0)""",
+            (event["eventId"], json.dumps(event), utc_now()),
+        )
+
+    def republish(self, event_id: str) -> bool:
+        """Make a previously stored event pending again (same eventId).
+
+        The revision is bumped so an in-flight flush cannot mark the event as
+        delivered after the replay requested another delivery.
+        """
+        with connect(self.db_path) as db:
+            cursor = db.execute(
+                """UPDATE event_outbox
+                   SET published_at = NULL, revision = revision + 1
+                   WHERE event_id = ?""",
+                (event_id,),
+            )
+            return cursor.rowcount > 0
+
+    def pending_count(self) -> int:
+        with connect(self.db_path) as db:
+            return db.execute(
+                "SELECT COUNT(*) FROM event_outbox WHERE published_at IS NULL"
+            ).fetchone()[0]
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stopping.clear()
+        self._thread = threading.Thread(
+            target=self._run, name=f"event-outbox-{self.db_path.stem}", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stopping.set()
+        if self._thread:
+            self._thread.join(timeout=3)
+
+    def _run(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                self.flush_once()
+            except Exception:
+                logger.exception("Event outbox flush failed")
+            self._stopping.wait(self.interval)
+
+    def flush_once(self) -> None:
+        with connect(self.db_path) as db:
+            rows = db.execute(
+                """SELECT event_id, event_json, revision FROM event_outbox
+                   WHERE published_at IS NULL
+                   ORDER BY created_at, rowid LIMIT 50"""
+            ).fetchall()
+        for row in rows:
+            if self._stopping.is_set():
+                return
+            event = json.loads(row["event_json"])
+            # Do not stop on failure: a later event may unblock this one.
+            if not self.broker.publish_and_wait(event):
+                continue
+            with connect(self.db_path) as db:
+                db.execute(
+                    """UPDATE event_outbox SET published_at = ?
+                       WHERE event_id = ? AND published_at IS NULL
+                         AND revision = ?""",
+                    (utc_now(), row["event_id"], row["revision"]),
+                )
 
 
 def request_json(
@@ -231,7 +434,7 @@ def request_json(
         method=method,
     )
     try:
-        with urlopen(request, timeout=3) as response:
+        with urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             content = response.read()
             content_type = response.headers.get("Content-Type", "application/json")
             logger.info("HTTP %s %s -> %s", method, path, response.status)

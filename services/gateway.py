@@ -4,7 +4,11 @@ from pathlib import Path
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
-from services.common import install_error_handlers, request_json
+from services.common import (
+    install_error_handlers,
+    install_request_logging,
+    request_json,
+)
 
 
 def create_app(order_url: str, tracking_url: str, settlement_url: str, document_url: str) -> FastAPI:
@@ -13,6 +17,7 @@ def create_app(order_url: str, tracking_url: str, settlement_url: str, document_
         description="Единая точка входа для клиентских запросов.",
     )
     install_error_handlers(app)
+    install_request_logging(app)
     home_page = Path(__file__).with_name("home.html").read_text(encoding="utf-8")
 
     def forward(

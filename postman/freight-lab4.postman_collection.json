@@ -10,6 +10,7 @@
     { "key": "clientId", "value": "c1a2b3c4-1111-4111-8111-111111111111" },
     { "key": "orderId", "value": "" },
     { "key": "invoiceId", "value": "" },
+    { "key": "invoicePollAttempts", "value": "0" },
     { "key": "paymentStatus", "value": "SUCCESS" }
   ],
   "item": [
@@ -70,8 +71,20 @@
           "script": {
             "type": "text/javascript",
             "exec": [
-              "pm.test('Invoice has been created', () => pm.expect(pm.response.json().invoiceId).to.be.ok);",
-              "pm.collectionVariables.set('invoiceId', pm.response.json().invoiceId);"
+              "const body = pm.response.json();",
+              "const attempts = Number(pm.collectionVariables.get('invoicePollAttempts') || 0);",
+              "if (body.invoiceId) {",
+              "  pm.test('Invoice has been created', () => pm.expect(body.invoiceId).to.be.ok);",
+              "  pm.collectionVariables.set('invoiceId', body.invoiceId);",
+              "  pm.collectionVariables.set('invoicePollAttempts', 0);",
+              "} else if (attempts < 20) {",
+              "  // Invoice is created asynchronously after delivery.completed; poll.",
+              "  pm.collectionVariables.set('invoicePollAttempts', attempts + 1);",
+              "  setTimeout(() => postman.setNextRequest('4. Read order and invoice ID'), 500);",
+              "} else {",
+              "  pm.collectionVariables.set('invoicePollAttempts', 0);",
+              "  pm.test('Invoice has been created', () => { throw new Error('Invoice was not created in time'); });",
+              "}"
             ]
           }
         }

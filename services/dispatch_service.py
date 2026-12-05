@@ -11,6 +11,7 @@ from services.common import (
     connect,
     install_error_handlers,
     install_internal_auth,
+    install_request_logging,
     record_event_once,
     utc_now,
 )
@@ -31,6 +32,7 @@ def create_app(db_path: Path, broker: InMemoryBroker) -> FastAPI:
     app = FastAPI(title="dispatch-service")
     install_error_handlers(app)
     install_internal_auth(app)
+    install_request_logging(app)
     with connect(db_path) as db:
         db.executescript(
             """CREATE TABLE IF NOT EXISTS drivers (

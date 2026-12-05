@@ -1,0 +1,12 @@
+.git
+.github
+.venv
+__pycache__
+*.py[cod]
+data
+tests
+docs
+api
+postman
+mocks
+*.md

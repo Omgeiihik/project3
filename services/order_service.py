@@ -1,4 +1,5 @@
 import json
+import threading
 import uuid
 from pathlib import Path
 from sqlite3 import Connection
@@ -9,10 +10,13 @@ from pydantic import BaseModel, Field
 
 from services.common import (
     ApiError,
+    EventOutbox,
     InMemoryBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
+    install_request_logging,
+    logger,
     new_event,
     record_event_once,
     request_json,
@@ -46,6 +50,16 @@ TRANSITIONS = {
 }
 
 
+_order_locks: dict[str, threading.Lock] = {}
+_order_locks_guard = threading.Lock()
+
+
+def order_lock(order_id: str) -> threading.Lock:
+    """Serialize saga execution for a single order across request threads."""
+    with _order_locks_guard:
+        return _order_locks.setdefault(order_id, threading.Lock())
+
+
 class Cargo(BaseModel):
     weightKg: float = Field(gt=0)
     volumeM3: float = Field(gt=0)
@@ -73,6 +87,7 @@ def create_app(
     app = FastAPI(title="order-service")
     install_error_handlers(app)
     install_internal_auth(app)
+    install_request_logging(app)
     with connect(db_path) as db:
         db.executescript(
             """CREATE TABLE IF NOT EXISTS orders (
@@ -93,8 +108,16 @@ def create_app(
                );
                CREATE TABLE IF NOT EXISTS processed_events (
                    event_id TEXT PRIMARY KEY
+               );
+               CREATE TABLE IF NOT EXISTS pending_compensations (
+                   order_id TEXT PRIMARY KEY, created_at TEXT NOT NULL,
+                   attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT
                );"""
         )
+
+    outbox = EventOutbox(db_path, broker)
+    app.add_event_handler("startup", outbox.start)
+    app.add_event_handler("shutdown", outbox.stop)
 
     def get_order(order_id: str) -> dict[str, Any]:
         with connect(db_path) as db:
@@ -124,36 +147,37 @@ def create_app(
             result["invoiceId"] = row["invoice_id"]
         return result
 
-    def publish_status(order_id: str, old_status: str | None, new_status: str) -> None:
-        with connect(db_path) as db:
-            row = db.execute(
-                "SELECT client_id FROM orders WHERE id = ?", (order_id,)
-            ).fetchone()
-        broker.publish(
+    def enqueue_status_event(
+        db: Connection,
+        order_id: str,
+        client_id: str,
+        old_status: str | None,
+        new_status: str,
+    ) -> None:
+        outbox.enqueue(
+            db,
             new_event(
                 "order.status.changed",
                 {
                     "orderId": order_id,
-                    "clientId": row["client_id"],
+                    "clientId": client_id,
                     "oldStatus": old_status,
                     "newStatus": new_status,
                 },
-            )
+            ),
         )
 
-    def transition_in_db(
-        db: Connection, order_id: str, next_status: str
-    ) -> str | None:
+    def transition_in_db(db: Connection, order_id: str, next_status: str) -> None:
         if next_status not in ORDER_STATUSES:
             raise ApiError(400, "Invalid order status", f"Unsupported status {next_status}.")
         row = db.execute(
-            "SELECT status FROM orders WHERE id = ?", (order_id,)
+            "SELECT status, client_id FROM orders WHERE id = ?", (order_id,)
         ).fetchone()
         if row is None:
             raise ApiError(404, "Order not found", f"Order {order_id} does not exist.")
         old_status = row["status"]
         if old_status == next_status:
-            return None
+            return
         if next_status not in TRANSITIONS[old_status]:
             raise ApiError(
                 409,
@@ -167,23 +191,213 @@ def create_app(
                VALUES (?, ?, ?, ?)""",
             (order_id, old_status, next_status, utc_now()),
         )
-        return old_status
+        enqueue_status_event(
+            db, order_id, row["client_id"], old_status, next_status
+        )
 
     def set_status(order_id: str, next_status: str) -> None:
         with connect(db_path) as db:
             db.execute("BEGIN IMMEDIATE")
-            old_status = transition_in_db(db, order_id, next_status)
-        if old_status is not None:
-            publish_status(order_id, old_status, next_status)
+            transition_in_db(db, order_id, next_status)
+
+    def order_document_types(order_id: str) -> set[str]:
+        with connect(db_path) as db:
+            rows = db.execute(
+                "SELECT document_type FROM order_documents WHERE order_id = ?",
+                (order_id,),
+            ).fetchall()
+        return {row["document_type"] for row in rows}
+
+    def compensate(order_id: str) -> list[str]:
+        """Idempotently release saga resources. Safe to call repeatedly."""
+        errors: list[str] = []
+        try:
+            request_json_call(
+                dispatch_url,
+                f"/internal/v1/dispatch/assign/{order_id}",
+                method="DELETE",
+            )
+        except ApiError as exc:
+            errors.append(f"assignment release failed: {exc.detail}")
+        try:
+            request_json_call(
+                document_url,
+                f"/internal/v1/documents/order/{order_id}",
+                method="DELETE",
+            )
+        except ApiError as exc:
+            errors.append(f"document cleanup failed: {exc.detail}")
+        return errors
+
+    def record_pending_compensation(order_id: str, errors: list[str]) -> None:
+        """Persist a failed compensation so a background worker retries it."""
+        with connect(db_path) as db:
+            db.execute(
+                """INSERT INTO pending_compensations
+                   (order_id, created_at, attempts, last_error)
+                   VALUES (?, ?, 1, ?)
+                   ON CONFLICT(order_id) DO UPDATE SET
+                       attempts = attempts + 1,
+                       last_error = excluded.last_error""",
+                (order_id, utc_now(), "; ".join(errors)),
+            )
+
+    def clear_pending_compensation(order_id: str) -> None:
+        with connect(db_path) as db:
+            db.execute(
+                "DELETE FROM pending_compensations WHERE order_id = ?", (order_id,)
+            )
+
+    def retry_pending_compensations() -> None:
+        with connect(db_path) as db:
+            order_ids = [
+                row["order_id"]
+                for row in db.execute(
+                    "SELECT order_id FROM pending_compensations ORDER BY created_at"
+                ).fetchall()
+            ]
+        for pending_order_id in order_ids:
+            errors = compensate(pending_order_id)
+            if errors:
+                record_pending_compensation(pending_order_id, errors)
+                logger.warning(
+                    "Compensation for order %s still failing: %s",
+                    pending_order_id,
+                    "; ".join(errors),
+                )
+            else:
+                clear_pending_compensation(pending_order_id)
+                logger.info(
+                    "Deferred compensation for order %s completed", pending_order_id
+                )
+
+    compensation_stop = threading.Event()
+    compensation_thread: threading.Thread | None = None
+
+    def start_compensation_worker() -> None:
+        nonlocal compensation_thread
+        if compensation_thread and compensation_thread.is_alive():
+            return
+        compensation_stop.clear()
+        compensation_thread = threading.Thread(
+            target=compensation_loop, name="order-compensation", daemon=True
+        )
+        compensation_thread.start()
+
+    def stop_compensation_worker() -> None:
+        compensation_stop.set()
+        if compensation_thread:
+            compensation_thread.join(timeout=3)
+
+    def compensation_loop() -> None:
+        while not compensation_stop.is_set():
+            try:
+                retry_pending_compensations()
+            except Exception:
+                logger.exception("Deferred compensation retry failed")
+            compensation_stop.wait(0.5)
+
+    app.add_event_handler("startup", start_compensation_worker)
+    app.add_event_handler("shutdown", stop_compensation_worker)
+
+    def run_creation_saga(
+        order_id: str, request: CreateOrderRequest
+    ) -> dict[str, Any]:
+        """Continue the creation saga from persisted state.
+
+        Every downstream operation is idempotent (routing cache, dispatch
+        assignment by orderId, documents unique per order/type), so the same
+        function is used for a fresh order and for resuming a crashed one.
+        """
+        try:
+            status = get_order(order_id)["status"]
+            if status == "CANCELLED":
+                compensation_errors = compensate(order_id)
+                detail = (
+                    "The original request was compensated; "
+                    "use a new Idempotency-Key to retry."
+                )
+                if compensation_errors:
+                    detail += "; compensation retry errors: " + "; ".join(
+                        compensation_errors
+                    )
+                raise ApiError(503, "Order saga failed", detail)
+            if status == "NEW":
+                route = request_json_call(
+                    routing_url,
+                    "/internal/v1/route/calculate",
+                    {
+                        "pickupAddress": request.pickupAddress,
+                        "deliveryAddress": request.deliveryAddress,
+                        "cargo": request.cargo.model_dump(),
+                    },
+                )
+                with connect(db_path) as db:
+                    db.execute(
+                        "UPDATE orders SET route_json = ? WHERE id = ?",
+                        (json.dumps(route), order_id),
+                    )
+                set_status(order_id, "ROUTE_CALCULATED")
+                status = "ROUTE_CALCULATED"
+            if status == "ROUTE_CALCULATED":
+                assignment = request_json_call(
+                    dispatch_url,
+                    "/internal/v1/dispatch/assign",
+                    {
+                        "orderId": order_id,
+                        "requiredCapacityKg": request.cargo.weightKg,
+                    },
+                )
+                with connect(db_path) as db:
+                    db.execute(
+                        "UPDATE orders SET driver_id = ?, vehicle_id = ? WHERE id = ?",
+                        (assignment["driverId"], assignment["vehicleId"], order_id),
+                    )
+                set_status(order_id, "ASSIGNED")
+                status = "ASSIGNED"
+            if status == "ASSIGNED":
+                existing_types = order_document_types(order_id)
+                for document_type in ("TRANSPORT_WAYBILL", "DRIVER_LOG"):
+                    if document_type in existing_types:
+                        continue
+                    document = request_json_call(
+                        document_url,
+                        "/internal/v1/documents/generate",
+                        {"orderId": order_id, "documentType": document_type},
+                    )
+                    with connect(db_path) as db:
+                        db.execute(
+                            """INSERT OR IGNORE INTO order_documents
+                               (document_id, order_id, document_type)
+                               VALUES (?, ?, ?)""",
+                            (document["documentId"], order_id, document_type),
+                        )
+            return get_order(order_id)
+        except ApiError as exc:
+            compensation_errors = compensate(order_id)
+            try:
+                set_status(order_id, "CANCELLED")
+            except ApiError as cancel_error:
+                compensation_errors.append(
+                    f"cancellation failed: {cancel_error.detail}"
+                )
+            if compensation_errors:
+                # A failed cleanup must not be forgotten: retry it in the
+                # background so an occupied vehicle cannot leak forever.
+                record_pending_compensation(order_id, compensation_errors)
+            else:
+                clear_pending_compensation(order_id)
+            detail = f"Order saga failed: {exc.detail}"
+            if compensation_errors:
+                detail += "; compensation errors: " + "; ".join(compensation_errors)
+            raise ApiError(503, "Order saga failed", detail) from exc
 
     def handle_delivery_completed(event: dict[str, Any]) -> None:
         order_id = event["payload"]["orderId"]
         with connect(db_path) as db:
             if not record_event_once(db, event["eventId"]):
                 return
-            old_status = transition_in_db(db, order_id, "DELIVERED")
-        if old_status is not None:
-            publish_status(order_id, old_status, "DELIVERED")
+            transition_in_db(db, order_id, "DELIVERED")
 
     def handle_invoice_created(event: dict[str, Any]) -> None:
         payload = event["payload"]
@@ -194,30 +408,22 @@ def create_app(
                 "UPDATE orders SET invoice_id = ? WHERE id = ?",
                 (payload["invoiceId"], payload["orderId"]),
             )
-            old_status = transition_in_db(db, payload["orderId"], "INVOICED")
-        if old_status is not None:
-            publish_status(payload["orderId"], old_status, "INVOICED")
+            transition_in_db(db, payload["orderId"], "INVOICED")
 
     def handle_payment_received(event: dict[str, Any]) -> None:
         order_id = event["payload"]["orderId"]
         with connect(db_path) as db:
             if not record_event_once(db, event["eventId"]):
                 return
-            old_status = transition_in_db(db, order_id, "PAID")
-            close_old_status = transition_in_db(db, order_id, "CLOSED")
-        if old_status is not None:
-            publish_status(order_id, old_status, "PAID")
-        if close_old_status is not None:
-            publish_status(order_id, close_old_status, "CLOSED")
+            transition_in_db(db, order_id, "PAID")
+            transition_in_db(db, order_id, "CLOSED")
 
     def handle_payment_failed(event: dict[str, Any]) -> None:
         order_id = event["payload"]["orderId"]
         with connect(db_path) as db:
             if not record_event_once(db, event["eventId"]):
                 return
-            old_status = transition_in_db(db, order_id, "PAYMENT_FAILED")
-        if old_status is not None:
-            publish_status(order_id, old_status, "PAYMENT_FAILED")
+            transition_in_db(db, order_id, "PAYMENT_FAILED")
 
     broker.subscribe("delivery.completed", handle_delivery_completed)
     broker.subscribe("invoice.created", handle_invoice_created)
@@ -246,128 +452,82 @@ def create_app(
                 "SELECT id, request_json, status FROM orders WHERE idempotency_key = ?",
                 (key,),
             ).fetchone()
-            if previous:
-                if previous["request_json"] != request_json:
-                    raise ApiError(
-                        409,
-                        "Idempotency key conflict",
-                        "The key was already used with a different order request.",
-                    )
-                if previous["status"] == "CANCELLED":
-                    raise ApiError(
-                        503,
-                        "Order saga failed",
-                        "The original request was compensated; use a new Idempotency-Key to retry.",
-                    )
-                document_count = db.execute(
-                    "SELECT COUNT(*) AS count FROM order_documents WHERE order_id = ?",
-                    (previous["id"],),
-                ).fetchone()["count"]
-                if previous["status"] != "ASSIGNED" or document_count != 2:
-                    raise ApiError(
-                        409,
-                        "Order creation in progress",
-                        "The original saga has not completed; retry with the same key shortly.",
-                    )
-                return get_order(previous["id"])
-            order_id = str(uuid.uuid4())
-            created_at = utc_now()
-            db.execute(
-                """INSERT INTO orders
-                   (id, client_id, pickup_address, delivery_address, cargo_json,
-                    status, created_at, idempotency_key, request_json)
-                   VALUES (?, ?, ?, ?, ?, 'NEW', ?, ?, ?)""",
-                (
-                    order_id,
-                    client_id,
-                    request.pickupAddress,
-                    request.deliveryAddress,
-                    json.dumps(request.cargo.model_dump()),
-                    created_at,
-                    key,
-                    request_json,
-                ),
-            )
-            db.execute(
-                """INSERT INTO order_status_history
-                   (order_id, old_status, new_status, changed_at)
-                   VALUES (?, NULL, 'NEW', ?)""",
-                (order_id, created_at),
-            )
-        publish_status(order_id, None, "NEW")
-
-        assigned = False
-        try:
-            route = request_json_call(
-                routing_url,
-                "/internal/v1/route/calculate",
-                {
-                    "pickupAddress": request.pickupAddress,
-                    "deliveryAddress": request.deliveryAddress,
-                    "cargo": request.cargo.model_dump(),
-                },
-            )
-            with connect(db_path) as db:
+            if previous is None:
+                order_id = str(uuid.uuid4())
+                created_at = utc_now()
                 db.execute(
-                    "UPDATE orders SET route_json = ? WHERE id = ?",
-                    (json.dumps(route), order_id),
+                    """INSERT INTO orders
+                       (id, client_id, pickup_address, delivery_address, cargo_json,
+                        status, created_at, idempotency_key, request_json)
+                       VALUES (?, ?, ?, ?, ?, 'NEW', ?, ?, ?)""",
+                    (
+                        order_id,
+                        client_id,
+                        request.pickupAddress,
+                        request.deliveryAddress,
+                        json.dumps(request.cargo.model_dump()),
+                        created_at,
+                        key,
+                        request_json,
+                    ),
                 )
-            set_status(order_id, "ROUTE_CALCULATED")
-
-            assignment = request_json_call(
-                dispatch_url,
-                "/internal/v1/dispatch/assign",
-                {"orderId": order_id, "requiredCapacityKg": request.cargo.weightKg},
-            )
-            assigned = True
-            with connect(db_path) as db:
                 db.execute(
-                    "UPDATE orders SET driver_id = ?, vehicle_id = ? WHERE id = ?",
-                    (assignment["driverId"], assignment["vehicleId"], order_id),
+                    """INSERT INTO order_status_history
+                       (order_id, old_status, new_status, changed_at)
+                       VALUES (?, NULL, 'NEW', ?)""",
+                    (order_id, created_at),
                 )
-            set_status(order_id, "ASSIGNED")
+                enqueue_status_event(db, order_id, client_id, None, "NEW")
 
-            for document_type in ("TRANSPORT_WAYBILL", "DRIVER_LOG"):
-                document = request_json_call(
-                    document_url,
-                    "/internal/v1/documents/generate",
-                    {"orderId": order_id, "documentType": document_type},
+        if previous is not None:
+            previous_id = previous["id"]
+            if previous["request_json"] != request_json:
+                raise ApiError(
+                    409,
+                    "Idempotency key conflict",
+                    "The key was already used with a different order request.",
                 )
-                with connect(db_path) as db:
-                    db.execute(
-                        """INSERT OR IGNORE INTO order_documents
-                           (document_id, order_id, document_type) VALUES (?, ?, ?)""",
-                        (document["documentId"], order_id, document_type),
-                    )
-            return get_order(order_id)
-        except ApiError as exc:
-            compensation_errors = []
-            if assigned:
-                try:
-                    request_json_call(
-                        dispatch_url,
-                        f"/internal/v1/dispatch/assign/{order_id}",
-                        method="DELETE",
-                    )
-                except ApiError as compensation_error:
-                    compensation_errors.append(
-                        f"assignment release failed: {compensation_error.detail}"
-                    )
-            try:
-                request_json_call(
-                    document_url,
-                    f"/internal/v1/documents/order/{order_id}",
-                    method="DELETE",
+            previous_status = previous["status"]
+            if previous_status == "CANCELLED":
+                # The first compensation may have failed (for example while
+                # dispatch was unavailable). Retry it on every replay: both
+                # release and document deletion are idempotent.
+                compensation_errors = compensate(previous_id)
+                if compensation_errors:
+                    # Keep the retry alive in the background as well, so the
+                    # vehicle is released even if the client never replays.
+                    record_pending_compensation(previous_id, compensation_errors)
+                else:
+                    clear_pending_compensation(previous_id)
+                detail = (
+                    "The original request was compensated; "
+                    "use a new Idempotency-Key to retry."
                 )
-            except ApiError as compensation_error:
-                compensation_errors.append(
-                    f"document cleanup failed: {compensation_error.detail}"
-                )
-            set_status(order_id, "CANCELLED")
-            detail = f"Order saga failed: {exc.detail}"
-            if compensation_errors:
-                detail += "; compensation errors: " + "; ".join(compensation_errors)
-            raise ApiError(503, "Order saga failed", detail) from exc
+                if compensation_errors:
+                    detail += "; compensation retry errors: " + "; ".join(
+                        compensation_errors
+                    )
+                raise ApiError(503, "Order saga failed", detail)
+            if previous_status not in {"NEW", "ROUTE_CALCULATED", "ASSIGNED"}:
+                # The saga already succeeded; return the current order even
+                # if it has progressed to IN_TRANSIT/DELIVERED/CLOSED.
+                return get_order(previous_id)
+            with order_lock(previous_id):
+                # Re-check inside the lock: a concurrent replay may have
+                # completed or compensated the saga while we waited.
+                current = get_order(previous_id)
+                if current["status"] not in {"NEW", "ROUTE_CALCULATED", "ASSIGNED"}:
+                    return current
+                if current["status"] == "ASSIGNED" and len(
+                    order_document_types(previous_id)
+                ) >= 2:
+                    return current
+                # Interrupted saga: resume from the persisted state instead of
+                # returning 409 forever.
+                return run_creation_saga(previous_id, request)
+
+        with order_lock(order_id):
+            return run_creation_saga(order_id, request)
 
     @app.get("/api/v1/orders")
     def list_orders(page: int = Query(default=0, ge=0), size: int = Query(default=20, ge=1, le=100)):

@@ -40,6 +40,8 @@ class Runtime:
         self.apps: list[tuple[str, FastAPI]] = self._build_apps()
         self._servers: list[uvicorn.Server] = []
         self._threads: list[threading.Thread] = []
+        self._servers_by_name: dict[str, uvicorn.Server] = {}
+        self._threads_by_name: dict[str, threading.Thread] = {}
 
     def _build_apps(self) -> list[tuple[str, FastAPI]]:
         db = self.data_dir
@@ -84,23 +86,35 @@ class Runtime:
     def gateway_url(self) -> str:
         return self.service_urls["gateway"]
 
+    def _make_server(self, service_name: str, app: FastAPI) -> uvicorn.Server:
+        config = uvicorn.Config(
+            app,
+            host=(
+                os.environ.get("FREIGHT_GATEWAY_HOST", "127.0.0.1")
+                if service_name == "gateway"
+                else "127.0.0.1"
+            ),
+            port=self.port_base + list(self.service_urls).index(service_name),
+            log_level="warning",
+            access_log=False,
+        )
+        return uvicorn.Server(config)
+
+    def _launch_server(self, service_name: str, server: uvicorn.Server) -> threading.Thread:
+        thread = threading.Thread(
+            target=server.run, name=f"{service_name}-http", daemon=True
+        )
+        self._servers.append(server)
+        self._threads.append(thread)
+        self._servers_by_name[service_name] = server
+        self._threads_by_name[service_name] = thread
+        thread.start()
+        return thread
+
     def start(self, timeout: float = 10) -> None:
         self.broker.start()
         for service_name, app in self.apps:
-            config = uvicorn.Config(
-                app,
-                host="127.0.0.1",
-                port=self.port_base + list(self.service_urls).index(service_name),
-                log_level="warning",
-                access_log=False,
-            )
-            server = uvicorn.Server(config)
-            thread = threading.Thread(
-                target=server.run, name=f"{service_name}-http", daemon=True
-            )
-            self._servers.append(server)
-            self._threads.append(thread)
-            thread.start()
+            self._launch_server(service_name, self._make_server(service_name, app))
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -112,6 +126,31 @@ class Runtime:
             time.sleep(0.05)
         self.stop()
         raise TimeoutError("Microservice startup timed out.")
+
+    def stop_service(self, service_name: str) -> None:
+        """Stop one service to simulate a failure in integration tests."""
+        server = self._servers_by_name[service_name]
+        server.should_exit = True
+        self._threads_by_name[service_name].join(timeout=5)
+
+    def start_service(self, service_name: str, timeout: float = 10) -> None:
+        """Restart a service previously stopped with ``stop_service``."""
+        thread = self._threads_by_name.get(service_name)
+        if thread and thread.is_alive():
+            return
+        app = dict(self.apps)[service_name]
+        new_thread = self._launch_server(
+            service_name, self._make_server(service_name, app)
+        )
+        server = self._servers_by_name[service_name]
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if server.started:
+                return
+            if not new_thread.is_alive():
+                raise RuntimeError(f"Service {service_name} failed to restart.")
+            time.sleep(0.05)
+        raise TimeoutError(f"Service {service_name} restart timed out.")
 
     def stop(self) -> None:
         for server in self._servers:

@@ -8,10 +8,12 @@ from pydantic import BaseModel, Field
 
 from services.common import (
     ApiError,
+    EventOutbox,
     InMemoryBroker,
     connect,
     install_error_handlers,
     install_internal_auth,
+    install_request_logging,
     new_event,
     record_event_once,
     utc_now,
@@ -33,6 +35,7 @@ def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI
     app = FastAPI(title="settlement-service")
     install_error_handlers(app)
     install_internal_auth(app)
+    install_request_logging(app)
     with connect(db_path) as db:
         db.executescript(
             """CREATE TABLE IF NOT EXISTS invoices (
@@ -49,8 +52,11 @@ def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI
                );"""
         )
 
+    outbox = EventOutbox(db_path, broker)
+    app.add_event_handler("startup", outbox.start)
+    app.add_event_handler("shutdown", outbox.stop)
+
     def create_invoice(order_id: str, amount: float, currency: str) -> dict[str, Any]:
-        created = False
         with connect(db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -66,7 +72,20 @@ def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI
                        VALUES (?, ?, ?, ?, 'PENDING', ?)""",
                     (invoice_id, order_id, amount, currency, created_at),
                 )
-                created = True
+                # Persist the event in the same transaction as the invoice so
+                # a crash cannot leave an invoice without invoice.created.
+                outbox.enqueue(
+                    db,
+                    new_event(
+                        "invoice.created",
+                        {
+                            "invoiceId": invoice_id,
+                            "orderId": order_id,
+                            "amount": amount,
+                            "currency": currency,
+                        },
+                    ),
+                )
             else:
                 invoice_id = row["id"]
                 created_at = row["created_at"]
@@ -77,7 +96,7 @@ def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI
                         "Invoice already exists",
                         "The order already has an invoice with different terms.",
                     )
-        invoice = {
+        return {
             "id": invoice_id,
             "orderId": order_id,
             "amount": amount,
@@ -85,19 +104,6 @@ def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI
             "status": invoice_status,
             "createdAt": created_at,
         }
-        if created:
-            broker.publish(
-                new_event(
-                    "invoice.created",
-                    {
-                        "invoiceId": invoice_id,
-                        "orderId": order_id,
-                        "amount": amount,
-                        "currency": currency,
-                    },
-                )
-            )
-        return invoice
 
     def handle_delivery_completed(event: dict[str, Any]) -> None:
         with connect(db_path) as db:
@@ -153,6 +159,7 @@ def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI
             sort_keys=True,
             separators=(",", ":"),
         )
+        replay_event_id: str | None = None
         with connect(db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             replay = db.execute(
@@ -166,51 +173,63 @@ def create_app(db_path: Path, broker: InMemoryBroker, order_url: str) -> FastAPI
                         "Idempotency key conflict",
                         "The key was already used with a different payment request.",
                     )
-                return json.loads(replay["response_json"])
-            invoice = db.execute(
-                "SELECT * FROM invoices WHERE id = ?", (invoice_id,)
-            ).fetchone()
-            if invoice is None:
-                raise ApiError(404, "Invoice not found", f"Invoice {invoice_id} does not exist.")
-            if invoice["status"] != "PENDING":
-                raise ApiError(
-                    409,
-                    "Invoice is not payable",
-                    f"Invoice status is {invoice['status']}.",
-                )
-            new_status = "PAID" if request.status == "SUCCESS" else "CANCELLED"
-            db.execute(
-                "UPDATE invoices SET status = ? WHERE id = ?",
-                (new_status, invoice_id),
-            )
-            if request.status == "SUCCESS":
-                event_type = "payment.received"
-                payload = {
-                    "paymentId": str(uuid.uuid4()),
-                    "invoiceId": invoice_id,
-                    "orderId": invoice["order_id"],
-                    "amount": invoice["amount"],
-                    "currency": invoice["currency"],
-                }
+                response_body = json.loads(replay["response_json"])
+                replay_event_id = response_body.get("eventId")
             else:
-                event_type = "payment.failed"
-                payload = {
+                invoice = db.execute(
+                    "SELECT * FROM invoices WHERE id = ?", (invoice_id,)
+                ).fetchone()
+                if invoice is None:
+                    raise ApiError(
+                        404, "Invoice not found", f"Invoice {invoice_id} does not exist."
+                    )
+                if invoice["status"] != "PENDING":
+                    raise ApiError(
+                        409,
+                        "Invoice is not payable",
+                        f"Invoice status is {invoice['status']}.",
+                    )
+                new_status = "PAID" if request.status == "SUCCESS" else "CANCELLED"
+                db.execute(
+                    "UPDATE invoices SET status = ? WHERE id = ?",
+                    (new_status, invoice_id),
+                )
+                if request.status == "SUCCESS":
+                    event_type = "payment.received"
+                    payload = {
+                        "paymentId": str(uuid.uuid4()),
+                        "invoiceId": invoice_id,
+                        "orderId": invoice["order_id"],
+                        "amount": invoice["amount"],
+                        "currency": invoice["currency"],
+                    }
+                else:
+                    event_type = "payment.failed"
+                    payload = {
+                        "invoiceId": invoice_id,
+                        "orderId": invoice["order_id"],
+                        "reason": "Payment gateway declined the payment.",
+                    }
+                event = new_event(event_type, payload)
+                response_body = {
                     "invoiceId": invoice_id,
-                    "orderId": invoice["order_id"],
-                    "reason": "Payment gateway declined the payment.",
+                    "status": new_status,
+                    "eventId": event["eventId"],
                 }
-            event = new_event(event_type, payload)
-            response_body = {
-                "invoiceId": invoice_id,
-                "status": new_status,
-                "eventId": event["eventId"],
-            }
-            db.execute(
-                """INSERT INTO payment_requests
-                   (idempotency_key, request_json, response_json) VALUES (?, ?, ?)""",
-                (key, request_json, json.dumps(response_body)),
-            )
-        broker.publish(event)
+                db.execute(
+                    """INSERT INTO payment_requests
+                       (idempotency_key, request_json, response_json)
+                       VALUES (?, ?, ?)""",
+                    (key, request_json, json.dumps(response_body)),
+                )
+                # Payment state and event are committed atomically. The outbox
+                # publisher retries until subscribers have handled the event.
+                outbox.enqueue(db, event)
+        if replay_event_id:
+            # A callback retry must recover an event that was lost after the
+            # payment commit (e.g. while it sat in the in-memory queue).
+            # Republishing with the same eventId keeps consumers idempotent.
+            outbox.republish(replay_event_id)
         return response_body
 
     return app
